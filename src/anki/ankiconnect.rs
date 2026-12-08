@@ -11,11 +11,6 @@ use std::{
     time::Duration,
 };
 
-use futures::{
-    stream,
-    StreamExt,
-    TryStreamExt,
-};
 use reqwest::Client;
 use serde::{
     de::DeserializeOwned,
@@ -32,6 +27,7 @@ use super::{
         Attachment,
         AttachmentKind,
         CreateOutcome,
+        DuplicateCheckNote,
         NewNote,
         NoteInfo,
         PROBE_TIMEOUT,
@@ -56,6 +52,8 @@ static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
 #[derive(Deserialize)]
 struct Field {
     value: String,
+    #[serde(default)]
+    order: u32,
 }
 
 #[derive(Deserialize)]
@@ -69,10 +67,19 @@ struct Note {
 
 impl From<Note> for NoteInfo {
     fn from(note: Note) -> Self {
+        let mut ordered: Vec<(u32, String, String)> = note
+            .fields
+            .into_iter()
+            .map(|(name, field)| (field.order, name, field.value))
+            .collect();
+        ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let field_order = ordered.iter().map(|(_, name, _)| name.clone()).collect();
+        let fields = ordered.into_iter().map(|(_, name, value)| (name, value)).collect();
         NoteInfo {
             id: note.note_id,
             note_type: note.model_name,
-            fields: note.fields.into_iter().map(|(name, field)| (name, field.value)).collect(),
+            fields,
+            field_order,
             cards: note.cards,
         }
     }
@@ -84,11 +91,18 @@ struct Response<T> {
     error: Option<String>,
 }
 
-fn build_request(
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MultiItem<T> {
+    Wrapped(Response<T>),
+    Bare(T),
+}
+
+fn action_body(
     connection: &AnkiConnectionSettings,
     action: &str,
     params: Option<serde_json::Value>,
-) -> reqwest::RequestBuilder {
+) -> serde_json::Value {
     let mut body = serde_json::Map::new();
     body.insert("action".to_string(), serde_json::Value::String(action.to_string()));
     body.insert("version".to_string(), serde_json::Value::Number((6).into()));
@@ -100,6 +114,15 @@ fn build_request(
     if !connection.api_key.is_empty() {
         body.insert("key".to_string(), serde_json::Value::String(connection.api_key.clone()));
     }
+    serde_json::Value::Object(body)
+}
+
+fn build_request(
+    connection: &AnkiConnectionSettings,
+    action: &str,
+    params: Option<serde_json::Value>,
+) -> reqwest::RequestBuilder {
+    let body = action_body(connection, action, params);
     HTTP_CLIENT.post(format!("{}/", base_url(connection))).json(&body)
 }
 
@@ -160,17 +183,73 @@ pub(super) async fn active_profile(anki: &Anki) -> Result<String, AnkiError> {
     request(anki, "getActiveProfile", None).await
 }
 
+pub(super) async fn decks(anki: &Anki) -> Result<Vec<String>, AnkiError> {
+    request(anki, "deckNames", None).await
+}
+
+/// Fetches all note types and their fields.
+///
+/// Batches `modelFieldNames` through AnkiConnect's `multi` action so loading many note
+/// types only makes one connection after `modelNamesAndIds` instead of overflowing
+/// AnkiConnect's small (`listen(5)`) socket backlog. Falls back sequentially when `multi`
+/// is unsupported.
 pub(super) async fn note_types(anki: &Anki) -> Result<Vec<Model>, AnkiError> {
     let model_ids: HashMap<String, u64> = request(anki, "modelNamesAndIds", None).await?;
-    stream::iter(model_ids)
-        .map(|(name, id)| async move {
-            let fields =
-                request(anki, "modelFieldNames", Some(json!({ "modelName": name }))).await?;
-            Ok(Model { name, id, fields, sample_note: None })
+    if model_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let models: Vec<(String, u64)> = model_ids.into_iter().collect();
+
+    if let Some(batched) = note_types_multi(anki, &models).await? {
+        return Ok(batched);
+    }
+
+    let mut result = Vec::with_capacity(models.len());
+    for (name, id) in models {
+        let fields = request(anki, "modelFieldNames", Some(json!({ "modelName": name }))).await?;
+        result.push(Model { name, id, fields, sample_note: None });
+    }
+    Ok(result)
+}
+
+async fn note_types_multi(
+    anki: &Anki,
+    models: &[(String, u64)],
+) -> Result<Option<Vec<Model>>, AnkiError> {
+    let actions: Vec<serde_json::Value> = models
+        .iter()
+        .map(|(name, _)| {
+            action_body(&anki.connection, "modelFieldNames", Some(json!({ "modelName": name })))
         })
-        .buffer_unordered(8)
-        .try_collect()
-        .await
+        .collect();
+    let items = match send::<Vec<MultiItem<Vec<String>>>>(
+        anki,
+        None,
+        "multi",
+        Some(json!({ "actions": actions })),
+    )
+    .await
+    {
+        Ok(Some(items)) if items.len() == models.len() => items,
+        Ok(_) | Err(AnkiError::Rejected(_) | AnkiError::Unconfirmed(_)) => return Ok(None),
+        Err(error @ (AnkiError::NotSent(_) | AnkiError::TimedOut(_))) => return Err(error),
+    };
+
+    let mut out = Vec::with_capacity(models.len());
+    for ((name, id), item) in models.iter().zip(items) {
+        let fields = match item {
+            MultiItem::Bare(fields) => fields,
+            MultiItem::Wrapped(Response { error: Some(error), .. }) => {
+                return Err(AnkiError::Rejected(anki.redact(error)));
+            }
+            MultiItem::Wrapped(Response { result: Some(fields), error: None }) => fields,
+            MultiItem::Wrapped(Response { result: None, error: None }) => {
+                return Err(AnkiError::Unconfirmed("Anki returned no result".into()));
+            }
+        };
+        out.push(Model { name: name.clone(), id: *id, fields, sample_note: None });
+    }
+    Ok(Some(out))
 }
 
 pub(super) async fn find_notes(anki: &Anki, query: &str) -> Result<Vec<u64>, AnkiError> {
@@ -232,6 +311,45 @@ pub(super) async fn create_note(anki: &Anki, note: &NewNote) -> Result<CreateOut
         }
         Err(error) => Err(error),
     }
+}
+
+pub(super) async fn can_add_notes(
+    anki: &Anki,
+    notes: &[DuplicateCheckNote],
+) -> Result<Vec<bool>, AnkiError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CheckDetail {
+        can_add: bool,
+        #[serde(default)]
+        error: Option<String>,
+    }
+
+    let payload: Vec<serde_json::Value> = notes
+        .iter()
+        .map(|n| {
+            json!({
+                "deckName": n.deck,
+                "modelName": n.model,
+                "fields": n.fields,
+                "options": {
+                    "allowDuplicate": false,
+                    "duplicateScope": n.scope,
+                }
+            })
+        })
+        .collect();
+    let results: Vec<CheckDetail> =
+        request(anki, "canAddNotesWithErrorDetail", Some(json!({ "notes": payload }))).await?;
+    Ok(results
+        .into_iter()
+        .map(|r| {
+            !r.can_add
+                && r.error
+                    .as_deref()
+                    .is_some_and(|msg| msg.to_ascii_lowercase().contains("duplicate"))
+        })
+        .collect())
 }
 
 async fn update_fields(
@@ -309,6 +427,11 @@ pub(super) async fn select_card(anki: &Anki, card_id: u64) -> Result<(), AnkiErr
 
 #[cfg(test)]
 mod tests {
+    use futures::{
+        stream,
+        StreamExt,
+        TryStreamExt,
+    };
     use serde_json::json;
 
     use super::*;
@@ -503,5 +626,203 @@ mod tests {
             .await
             .expect("every request must open its own connection")
             .unwrap();
+    }
+
+    async fn sequential_server(
+        handler: impl Fn(serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+        expected_requests: usize,
+        api_key: &str,
+    ) -> (Anki, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
+        use tokio::io::{
+            AsyncBufReadExt,
+            AsyncReadExt,
+            AsyncWriteExt,
+            BufReader,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let mut requests = Vec::with_capacity(expected_requests);
+            for _ in 0..expected_requests {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let response = handler(body.clone()).to_string();
+                requests.push(body);
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            response.len(),
+                            response
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            requests
+        });
+        (
+            super::super::probe(AnkiConnectionSettings {
+                host: "127.0.0.1".into(),
+                port: std::num::NonZeroU16::new(port).unwrap(),
+                api_key: api_key.into(),
+            }),
+            task,
+        )
+    }
+
+    #[tokio::test]
+    async fn note_types_uses_multi_and_preserves_api_key() {
+        let (anki, requests) = sequential_server(
+            |req| match req["action"].as_str().unwrap() {
+                "modelNamesAndIds" => {
+                    json!({ "result": { "Lapis": 100, "Kaishi": 200 }, "error": null })
+                }
+                "multi" => {
+                    let results: Vec<serde_json::Value> = req["params"]["actions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|sub| {
+                            assert_eq!(sub["key"], "secret-key");
+                            assert_eq!(sub["version"], 6);
+                            let fields = match sub["params"]["modelName"].as_str().unwrap() {
+                                "Lapis" => json!(["Expression", "ExpressionReading"]),
+                                "Kaishi" => json!(["Word", "Word Reading"]),
+                                other => panic!("unexpected model {other}"),
+                            };
+                            json!({ "result": fields, "error": null })
+                        })
+                        .collect();
+                    json!({ "result": results, "error": null })
+                }
+                other => panic!("unexpected action {other}"),
+            },
+            2,
+            "secret-key",
+        )
+        .await;
+
+        let mut models = anki.note_types().await.unwrap();
+        models.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].name, "Kaishi");
+        assert_eq!(models[0].id, 200);
+        assert_eq!(models[0].fields, vec!["Word", "Word Reading"]);
+        assert_eq!(models[1].name, "Lapis");
+        assert_eq!(models[1].id, 100);
+        assert_eq!(models[1].fields, vec!["Expression", "ExpressionReading"]);
+
+        let seen = requests.await.unwrap();
+        assert_eq!(seen[0]["action"], "modelNamesAndIds");
+        assert_eq!(seen[1]["action"], "multi");
+    }
+
+    #[tokio::test]
+    async fn note_types_falls_back_sequentially_when_multi_is_unsupported() {
+        let (anki, requests) = sequential_server(
+            |req| match req["action"].as_str().unwrap() {
+                "modelNamesAndIds" => {
+                    json!({ "result": { "A": 1, "B": 2, "C": 3 }, "error": null })
+                }
+                "multi" => json!({ "result": null, "error": "unsupported action" }),
+                "modelFieldNames" => {
+                    let name = req["params"]["modelName"].as_str().unwrap();
+                    json!({ "result": [format!("{name}1"), format!("{name}2")], "error": null })
+                }
+                other => panic!("unexpected action {other}"),
+            },
+            5,
+            "",
+        )
+        .await;
+
+        let mut models = anki.note_types().await.unwrap();
+        models.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].fields, vec!["A1", "A2"]);
+        assert_eq!(models[1].fields, vec!["B1", "B2"]);
+        assert_eq!(models[2].fields, vec!["C1", "C2"]);
+        assert_eq!(requests.await.unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn note_types_returns_empty_when_no_models_exist() {
+        let (anki, requests) =
+            sequential_server(|_| json!({ "result": {}, "error": null }), 1, "").await;
+
+        let models = anki.note_types().await.unwrap();
+        assert!(models.is_empty());
+        assert_eq!(requests.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn can_add_notes_flags_duplicates_and_notes_preserve_field_order() {
+        let (anki, requests) = sequential_server(
+            |req| match req["action"].as_str().unwrap() {
+                "notesInfo" => json!({
+                    "result": [{
+                        "noteId": 42,
+                        "modelName": "Japanese-75658",
+                        "cards": [101],
+                        "fields": {
+                            "Expression": { "value": "<b>一つ</b>だ。", "order": 7 },
+                            "Vocabulary-Kanji": { "value": "一つ", "order": 0 },
+                            "Vocabulary-Kana": { "value": "ひとつ", "order": 2 }
+                        }
+                    }],
+                    "error": null
+                }),
+                "canAddNotesWithErrorDetail" => json!({
+                    "result": [
+                        { "canAdd": false, "error": "cannot create note because it is a duplicate" },
+                        { "canAdd": true }
+                    ],
+                    "error": null
+                }),
+                other => panic!("unexpected action {other}"),
+            },
+            2,
+            "",
+        )
+        .await;
+
+        let notes = anki.notes(&[42]).await.unwrap();
+        assert_eq!(
+            notes[0].field_order,
+            vec!["Vocabulary-Kanji", "Vocabulary-Kana", "Expression"]
+        );
+
+        let checks = vec![
+            DuplicateCheckNote {
+                deck: "Core".into(),
+                model: "JP-ImmersionNote".into(),
+                fields: HashMap::from([("Expression".into(), "仮病".into())]),
+                scope: "deck",
+            },
+            DuplicateCheckNote {
+                deck: "Core".into(),
+                model: "JP-ImmersionNote".into(),
+                fields: HashMap::from([("Expression".into(), "未知".into())]),
+                scope: "deck",
+            },
+        ];
+        assert_eq!(anki.duplicate_checks(&checks).await.unwrap(), vec![true, false]);
+        assert_eq!(requests.await.unwrap().len(), 2);
     }
 }

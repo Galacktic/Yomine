@@ -133,6 +133,7 @@ pub struct Open<'a> {
 fn mode_key(mode: MiningMode) -> &'static str {
     match mode {
         MiningMode::Local => "local",
+        MiningMode::Audiobook => "audiobook",
         MiningMode::Asbplayer => "asbplayer",
     }
 }
@@ -209,6 +210,7 @@ pub fn recent(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<RecentFil
     .query_map(params![limit as i64], |r| {
         let mode = match r.get::<_, Option<String>>(7)?.as_deref() {
             Some("local") => Some(MiningMode::Local),
+            Some("audiobook") => Some(MiningMode::Audiobook),
             Some(_) => Some(MiningMode::Asbplayer),
             None => None,
         };

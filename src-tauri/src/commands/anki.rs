@@ -46,6 +46,28 @@ pub async fn list_anki_models(
         .collect())
 }
 
+/// All deck names in the open Anki profile.
+#[tauri::command]
+pub async fn list_anki_decks(
+    connection: AnkiConnectionSettings,
+) -> Result<Vec<String>, String> {
+    let anki = anki::probe(connection).detected().await;
+    let mut decks = anki.decks().await.map_err(|e| e.to_string())?;
+    decks.sort();
+    Ok(decks)
+}
+
+/// Note types present in `decks` that aren't in `mapped` yet.
+#[tauri::command]
+pub async fn list_deck_note_types(
+    connection: AnkiConnectionSettings,
+    decks: Vec<String>,
+    mapped: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let anki = anki::probe(connection).detected().await;
+    anki.unmapped_note_types_in_decks(&decks, &mapped).await.map_err(|e| e.to_string())
+}
+
 #[derive(serde::Serialize)]
 pub struct ConnectionError {
     message: String,

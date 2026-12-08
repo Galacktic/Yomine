@@ -67,6 +67,22 @@ pub enum MpvLaunchOutcome {
     NotFound,
 }
 
+fn build_mpv_command(
+    mpv_path: &str,
+    ipc_endpoint: &str,
+    video_path: &str,
+    subtitle_path: Option<&str>,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(mpv_path);
+    command.arg(format!("--input-ipc-server={ipc_endpoint}"));
+    if let Some(subtitles) = subtitle_path {
+        command.arg(format!("--sub-file={subtitles}"));
+    }
+    // Terminate option parsing so filenames starting with `-` are never treated as mpv flags.
+    command.arg("--").arg(video_path);
+    command
+}
+
 /// Launch mpv on the IPC endpoint `MpvManager` polls (issue #89), so timestamps seek in
 /// it within ~1s. `subtitle_path` is the file Yomine loaded, so mpv shows the same lines.
 /// Refuses while an mpv is already connected — a second instance would fight over the
@@ -82,12 +98,13 @@ pub async fn launch_mpv(
         return Err("MPV is already connected".to_string());
     }
     let mpv_path = { state.lock().unwrap().settings.mpv_path.clone() };
-    let mut command = std::process::Command::new(&mpv_path);
-    command.arg(format!("--input-ipc-server={}", yomine::mpv::default_mpv_endpoint()));
-    if let Some(subtitles) = &subtitle_path {
-        command.arg(format!("--sub-file={subtitles}"));
-    }
-    match command.arg(&video_path).spawn() {
+    let mut command = build_mpv_command(
+        &mpv_path,
+        &yomine::mpv::default_mpv_endpoint(),
+        &video_path,
+        subtitle_path.as_deref(),
+    );
+    match command.spawn() {
         Ok(mut child) => {
             // Reap in the background so an exited mpv never lingers as a zombie.
             tauri::async_runtime::spawn_blocking(move || {
@@ -97,5 +114,25 @@ pub async fn launch_mpv(
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(MpvLaunchOutcome::NotFound),
         Err(e) => Err(format!("Failed to launch mpv ({}): {}", mpv_path, e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_mpv_command;
+
+    #[test]
+    fn mpv_command_separates_options_from_video_path() {
+        let cmd = build_mpv_command("mpv", "/tmp/mpv.sock", "--script=/evil.lua", Some("sub.srt"));
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            args,
+            vec![
+                "--input-ipc-server=/tmp/mpv.sock",
+                "--sub-file=sub.srt",
+                "--",
+                "--script=/evil.lua",
+            ]
+        );
     }
 }

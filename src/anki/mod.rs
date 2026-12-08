@@ -22,6 +22,7 @@ pub use client::{
     AttachmentKind,
     Backend,
     CreateOutcome,
+    DuplicateCheckNote,
     MissingFeature,
     MissingPermissions,
     NewNote,

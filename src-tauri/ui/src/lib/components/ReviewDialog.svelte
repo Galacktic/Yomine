@@ -11,6 +11,7 @@
 	import { cachedEntries, entryLabel, fetchEntries, glossarySummary } from '$lib/definitions';
 	import {
 		getLineMedia,
+		getTermImagePreview,
 		prepareMedia,
 		type DefinitionEntry,
 		type SentenceDto,
@@ -296,13 +297,23 @@
 		el?.scrollIntoView({ block: 'nearest' });
 	}
 
-	// Local mode shows frames; the cutter keeps the clips for mining.
+	// Local mode shows video frames; Audiobook mode shows Brave Search term images when configured.
 	const showFrames = $derived($miningMode === 'local' && $localVideo !== null);
+	const showBraveImages = $derived(
+		$miningMode === 'audiobook' && Boolean($settings?.brave_api_key?.trim())
+	);
+	const showImages = $derived(showFrames || showBraveImages);
+	const canPlayClip = $derived(
+		($miningMode === 'local' || $miningMode === 'audiobook') && $localVideo !== null
+	);
 	let frames = $state<Record<string, string | null>>({});
+	let termImages = $state<Record<string, string | null>>({});
 	const requestedFrames = new Set<string>();
 	const cueKey = (t: TimeStampDto) => `${t.start_secs}:${t.end_secs}`;
 	const frameOf = (row: Row) =>
 		row.sentence?.timestamp ? frames[cueKey(row.sentence.timestamp)] : null;
+	const imageOf = (row: Row): string | null | undefined =>
+		showFrames ? frameOf(row) : showBraveImages ? termImages[row.lemma] : null;
 
 	$effect(() => {
 		if (!showFrames) return;
@@ -316,6 +327,43 @@
 				// One at a time, so they don't all start ffmpeg at once.
 				for (const c of fresh) frames[cueKey(c)] = await getLineMedia(c, 'frame').catch(() => null);
 			});
+	});
+
+	let bravePumpActive = false;
+	let destroyed = false;
+	$effect(() => () => {
+		destroyed = true;
+	});
+
+	async function pumpBraveImages() {
+		if (bravePumpActive) return;
+		bravePumpActive = true;
+		try {
+			while (!destroyed && showBraveImages) {
+				const target =
+					focused && !(focused.lemma in termImages)
+						? focused.lemma
+						: rows.find((r) => !(r.lemma in termImages))?.lemma;
+				if (!target) break;
+				const uri = await getTermImagePreview(target).catch(() => null);
+				if (destroyed) break;
+				termImages[target] = uri;
+			}
+		} finally {
+			bravePumpActive = false;
+		}
+	}
+
+	$effect(() => {
+		if (!showBraveImages) return;
+		void focused?.lemma;
+		void rows.length;
+		if (
+			(focused && !(focused.lemma in termImages)) ||
+			rows.some((r) => !(r.lemma in termImages))
+		) {
+			void pumpBraveImages();
+		}
 	});
 
 	let pane = $state<HTMLElement | null>(null);
@@ -344,11 +392,11 @@
 		});
 	});
 
-	/** Local mode plays the cut audio; otherwise the player seeks to the line. */
+	/** Local/Audiobook mode plays the cut audio; otherwise the player seeks to the line. */
 	async function play(row: Row) {
 		const cue = row.sentence?.timestamp;
 		if (!cue) return;
-		if (!showFrames) {
+		if (!canPlayClip) {
 			void seekTimestamp(cue.start_secs, cue.start_label);
 			return;
 		}
@@ -416,7 +464,7 @@
 			<ul onkeydown={moveFocus}>
 				{#each rows as row (row.key)}
 					{@const entry = entryOf(row)}
-					{@const frame = frameOf(row)}
+					{@const frame = imageOf(row)}
 					<li class="row" class:off={!row.ticked} class:focused={focused?.key === row.key}>
 						<input
 							type="checkbox"
@@ -426,12 +474,12 @@
 						/>
 						<button
 							class="row-main"
-							class:framed={showFrames}
+							class:framed={showImages}
 							data-row={row.key}
 							aria-current={focused?.key === row.key}
 							onclick={() => (focusedKey = row.key)}
 						>
-							{#if showFrames}
+							{#if showImages}
 								<span class="thumb"
 									>{#if frame}<img src={frame} alt="" />{/if}</span
 								>
@@ -502,22 +550,33 @@
 				{@const row = focused}
 				{@const list = entries[scanOf(row)]}
 				{@const chosen = entryOf(row)}
-				{@const frame = frameOf(row)}
+				{@const frame = imageOf(row)}
 				{@const cue = row.sentence?.timestamp ?? null}
 				{@const changed =
 					row.term !== null &&
 					row.entryIndex !== undefined &&
 					(defaults[row.key] === null || defaults[row.key]! >= 0) &&
 					row.entryIndex !== defaults[row.key]}
-				<header class="detail-head" class:framed={showFrames}>
-					{#if showFrames}
+				<header class="detail-head" class:framed={showImages}>
+					{#if showImages}
 						<button
 							class="frame-thumb"
-							title={enlarged ? 'Shrink the frame' : 'Enlarge the frame'}
+							disabled={!frame}
+							title={frame
+								? enlarged
+									? 'Shrink the image'
+									: 'Enlarge the image'
+								: frame === null
+									? 'No image found'
+									: 'Looking up image…'}
 							aria-expanded={enlarged}
-							onclick={() => (enlarged = !enlarged)}
+							onclick={() => frame && (enlarged = !enlarged)}
 						>
-							{#if frame}<img src={frame} alt="Frame at this line" />{/if}
+							{#if frame}
+								<img src={frame} alt={`Image for ${row.lemma}`} />
+							{:else if frame === null}
+								<span class="thumb-empty">No image</span>
+							{/if}
 						</button>
 					{/if}
 					<div class="detail-title">
@@ -543,13 +602,13 @@
 							{@render highlighted(row)}
 						</p>
 						<div class="where">
-							{#if cue && (showFrames || $playerConnected)}
+							{#if cue && (canPlayClip || $playerConnected)}
 								{@const isPlaying = playing === cueKey(cue)}
 								<button
 									class="play"
 									title={isPlaying
 										? 'Stop the sentence audio'
-										: showFrames
+										: canPlayClip
 											? 'Play the sentence audio'
 											: 'Play this line in the player'}
 									aria-pressed={isPlaying}
@@ -582,9 +641,9 @@
 						</div>
 					</div>
 				</header>
-				{#if showFrames && enlarged && frame}
-					<button class="frame-large" title="Shrink the frame" onclick={() => (enlarged = false)}>
-						<img src={frame} alt="Frame at this line" />
+				{#if showImages && enlarged && frame}
+					<button class="frame-large" title="Shrink the image" onclick={() => (enlarged = false)}>
+						<img src={frame} alt={`Image for ${row.lemma}`} />
 					</button>
 				{/if}
 
@@ -971,6 +1030,17 @@
 	.frame-thumb {
 		aspect-ratio: 16 / 9;
 		border-radius: var(--radius-sm);
+	}
+	.frame-thumb:disabled {
+		cursor: default;
+	}
+	.thumb-empty {
+		display: grid;
+		place-items: center;
+		width: 100%;
+		height: 100%;
+		font-size: 0.7rem;
+		color: var(--text-muted);
 	}
 	.frame-thumb[aria-expanded='true'] {
 		border-color: var(--accent);

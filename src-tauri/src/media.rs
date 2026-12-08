@@ -82,6 +82,13 @@ pub enum MediaSource {
         format: MediaFormat,
         mappings: HashMap<String, FieldMapping>,
     },
+    Audiobook {
+        audio: Option<PathBuf>,
+        ffmpeg_path: String,
+        format: MediaFormat,
+        brave_api_key: String,
+        mappings: HashMap<String, FieldMapping>,
+    },
 }
 
 /// The fields a note type's media go in; `None` when neither is chosen.
@@ -112,6 +119,13 @@ impl MediaSource {
                 format: state.settings.media_format.clone(),
                 mappings: state.settings.anki_model_mappings.clone(),
             }),
+            MiningMode::Audiobook => Ok(Self::Audiobook {
+                audio: state.file.local_video.clone(),
+                ffmpeg_path: state.settings.ffmpeg_path.clone(),
+                format: state.settings.media_format.clone(),
+                brave_api_key: state.settings.brave_api_key.clone(),
+                mappings: state.settings.anki_model_mappings.clone(),
+            }),
         }
     }
 
@@ -123,7 +137,11 @@ impl MediaSource {
         fingerprint: &str,
         timestamp: Option<&TimeStampDto>,
     ) -> Option<(String, String)> {
-        let Self::LocalFile { video, mappings, .. } = self else { return None };
+        let (media_path, mappings, match_tmdb) = match self {
+            Self::LocalFile { video, mappings, .. } => (video, mappings, true),
+            Self::Audiobook { audio: Some(audio), mappings, .. } => (audio, mappings, false),
+            _ => return None,
+        };
         let field = match mappings.get(note_type)?.source_field.as_deref() {
             Some(field) => field.to_string(),
             None => anki::known_note_types::detect(note_type, &[])?.source?.to_string(),
@@ -131,11 +149,15 @@ impl MediaSource {
         if field.is_empty() {
             return None;
         }
-        let found = db::with(|conn| works::source_match(conn, fingerprint)).ok().flatten();
+        let found = if match_tmdb {
+            db::with(|conn| works::source_match(conn, fingerprint)).ok().flatten()
+        } else {
+            None
+        };
         let page = found.as_ref().map(|(m, _)| tmdb_page(m));
         let shown = found.map(|(m, _)| catalog::displayed(m));
         let at = timestamp.map(|t| t.start_secs);
-        Some((field, source_text(video, shown.as_ref(), page.as_deref(), at)))
+        Some((field, source_text(media_path, shown.as_ref(), page.as_deref(), at)))
     }
 
     /// Checked before a batch records an item, so it pauses instead of failing each one.
@@ -145,6 +167,10 @@ impl MediaSource {
             Self::LocalFile { video, ffmpeg_path, .. } => {
                 return validate_local(video, ffmpeg_path).await
             }
+            Self::Audiobook { audio: Some(audio), ffmpeg_path, .. } => {
+                return validate_local(audio, ffmpeg_path).await
+            }
+            Self::Audiobook { audio: None, .. } => return Ok(()),
         };
         let status = player
             .status()
@@ -179,65 +205,155 @@ impl MediaSource {
         Ok(())
     }
 
-    /// Cuts `note_type`'s missing parts from `timestamp` to attach to the note; asbplayer
-    /// records its media into the note later, so it cuts nothing.
+    /// Cuts `note_type`'s missing parts from `timestamp` (or fetches Brave images in
+    /// Audiobook mode) to attach to the note; asbplayer records its media into the note later.
     pub async fn cut(
         &self,
         note_type: &str,
-        timestamp: &TimeStampDto,
+        word: &str,
+        timestamp: Option<&TimeStampDto>,
         media: Media,
     ) -> Result<Cut, String> {
-        let Self::LocalFile { video, ffmpeg_path, format, mappings } = self else {
-            return Ok(Cut::nothing(media));
-        };
-        let (audio_field, picture_field) =
-            media_fields(mappings.get(note_type)).ok_or_else(|| {
-                format!("Choose where {note_type} keeps sentence audio and screenshots in Anki Settings")
-            })?;
-        let cutter = cutter_for(video, ffmpeg_path, format);
-        let clips = cutter.clips(timestamp).await?;
-        let mut cut = Cut::nothing(media);
-        let parts = [
-            (AttachmentKind::Audio, audio_field, &clips.audio),
-            (AttachmentKind::Picture, picture_field, &clips.picture),
-        ];
-        for (kind, field, clip) in parts {
-            let part = part_mut(&mut cut.media, kind);
-            let Some(field) = field else {
-                *part = Part::NotRequested;
-                continue;
-            };
-            if !part.missing() {
-                continue;
-            }
-            let file = clip.as_ref().map_err(String::clone).and_then(|file| {
-                std::fs::read(&file.path)
-                    .map(|bytes| (bytes, file.extension))
-                    .map_err(|e| e.to_string())
-            });
-            match file {
-                Ok((bytes, extension)) => {
-                    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    if kind == AttachmentKind::Picture {
-                        cut.preview = Some(Preview::DataUri(data_uri(extension, &data)));
+        match self {
+            Self::Asbplayer { .. } => Ok(Cut::nothing(media)),
+            Self::LocalFile { video, ffmpeg_path, format, mappings } => {
+                let Some(timestamp) = timestamp else {
+                    return Ok(Cut::nothing(media));
+                };
+                let (audio_field, picture_field) =
+                    media_fields(mappings.get(note_type)).ok_or_else(|| {
+                        format!("Choose where {note_type} keeps sentence audio and screenshots in Anki Settings")
+                    })?;
+                let cutter = cutter_for(video, ffmpeg_path, format);
+                let clips = cutter.clips(timestamp, true).await?;
+                let mut cut = Cut::nothing(media);
+                let parts = [
+                    (AttachmentKind::Audio, audio_field, &clips.audio),
+                    (AttachmentKind::Picture, picture_field, &clips.picture),
+                ];
+                for (kind, field, clip) in parts {
+                    let part = part_mut(&mut cut.media, kind);
+                    let Some(field) = field else {
+                        *part = Part::NotRequested;
+                        continue;
+                    };
+                    if !part.missing() {
+                        continue;
                     }
-                    let filename = clip_name(&bytes, extension);
-                    cut.attachments.push(Attachment {
-                        kind,
-                        filename,
-                        data,
-                        fields: vec![field.into()],
+                    let file = clip.as_ref().map_err(String::clone).and_then(|file| {
+                        std::fs::read(&file.path)
+                            .map(|bytes| (bytes, file.extension))
+                            .map_err(|e| e.to_string())
                     });
-                    *part = Part::Done;
+                    match file {
+                        Ok((bytes, extension)) => {
+                            let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            if kind == AttachmentKind::Picture {
+                                cut.preview = Some(Preview::DataUri(data_uri(extension, &data)));
+                            }
+                            let filename = clip_name(&bytes, extension);
+                            cut.attachments.push(Attachment {
+                                kind,
+                                filename,
+                                data,
+                                fields: vec![field.into()],
+                            });
+                            *part = Part::Done;
+                        }
+                        Err(error) => {
+                            cutter.forget(timestamp);
+                            *part = Part::Failed;
+                            cut.error = Some(error);
+                        }
+                    }
                 }
-                Err(error) => {
-                    cutter.forget(timestamp);
-                    *part = Part::Failed;
-                    cut.error = Some(error);
+                Ok(cut)
+            }
+            Self::Audiobook { audio, ffmpeg_path, format, brave_api_key, mappings } => {
+                let (audio_field, picture_field) =
+                    media_fields(mappings.get(note_type)).ok_or_else(|| {
+                        format!("Choose where {note_type} keeps sentence audio and screenshots in Anki Settings")
+                    })?;
+                let mut cut = Cut::nothing(media);
+
+                if let Some(field) = audio_field {
+                    if cut.media.audio.missing() {
+                        if let (Some(audio_path), Some(ts)) = (audio, timestamp) {
+                            let cutter = cutter_for(audio_path, ffmpeg_path, format);
+                            match cutter.clips(ts, false).await {
+                                Ok(clips) => {
+                                    let file = clips.audio.as_ref().map_err(String::clone).and_then(
+                                        |file| {
+                                            std::fs::read(&file.path)
+                                                .map(|bytes| (bytes, file.extension))
+                                                .map_err(|e| e.to_string())
+                                        },
+                                    );
+                                    match file {
+                                        Ok((bytes, extension)) => {
+                                            let data = base64::engine::general_purpose::STANDARD
+                                                .encode(&bytes);
+                                            let filename = clip_name(&bytes, extension);
+                                            cut.attachments.push(Attachment {
+                                                kind: AttachmentKind::Audio,
+                                                filename,
+                                                data,
+                                                fields: vec![field.into()],
+                                            });
+                                            cut.media.audio = Part::Done;
+                                        }
+                                        Err(error) => {
+                                            cutter.forget(ts);
+                                            cut.media.audio = Part::Failed;
+                                            cut.error = Some(error);
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    cut.media.audio = Part::Failed;
+                                    cut.error = Some(error);
+                                }
+                            }
+                        } else {
+                            cut.media.audio = Part::NotRequested;
+                        }
+                    }
+                } else {
+                    cut.media.audio = Part::NotRequested;
                 }
+
+                if let Some(field) = picture_field {
+                    if cut.media.picture.missing() {
+                        match yomine::media::brave::search_image(brave_api_key, word).await {
+                            Ok(Some((bytes, extension))) => {
+                                let data =
+                                    base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                cut.preview = Some(Preview::DataUri(data_uri(extension, &data)));
+                                let filename = clip_name(&bytes, extension);
+                                cut.attachments.push(Attachment {
+                                    kind: AttachmentKind::Picture,
+                                    filename,
+                                    data,
+                                    fields: vec![field.into()],
+                                });
+                                cut.media.picture = Part::Done;
+                            }
+                            Ok(None) => {
+                                cut.media.picture = Part::NotRequested;
+                            }
+                            Err(error) => {
+                                cut.media.picture = Part::Failed;
+                                cut.error.get_or_insert(error);
+                            }
+                        }
+                    }
+                } else {
+                    cut.media.picture = Part::NotRequested;
+                }
+
+                Ok(cut)
             }
         }
-        Ok(cut)
     }
 
     /// Adds the missing parts of `media` to a note that exists.
@@ -245,6 +361,7 @@ impl MediaSource {
         &self,
         player: &PlayerHandle,
         note_id: u64,
+        word: &str,
         timestamp: Option<&TimeStampDto>,
         media: Media,
         progress: &Channel<LoadingMessage>,
@@ -263,23 +380,33 @@ impl MediaSource {
                 }
             }
             Self::LocalFile { .. } => {
-                let Some(timestamp) = timestamp else {
+                if timestamp.is_none() {
                     return Attached::failed(media, "This line has no timestamp to cut media from");
-                };
+                }
                 let _ = progress.send(LoadingMessage::new("Cutting audio & screenshot…"));
-                self.attach_cut(note_id, timestamp, media).await
+                self.attach_cut(note_id, word, timestamp, media).await
+            }
+            Self::Audiobook { .. } => {
+                let _ = progress.send(LoadingMessage::new("Preparing audiobook audio & image…"));
+                self.attach_cut(note_id, word, timestamp, media).await
             }
         }
     }
 
-    async fn attach_cut(&self, note_id: u64, timestamp: &TimeStampDto, media: Media) -> Attached {
+    async fn attach_cut(
+        &self,
+        note_id: u64,
+        word: &str,
+        timestamp: Option<&TimeStampDto>,
+        media: Media,
+    ) -> Attached {
         let anki = anki::current();
         let note = match anki.notes(&[note_id]).await.map(|notes| notes.into_iter().next()) {
             Ok(Some(note)) => note,
             Ok(None) => return Attached::failed(media, "Anki no longer has this note"),
             Err(e) => return Attached::failed(media, e.to_string()),
         };
-        let cut = match self.cut(&note.note_type, timestamp, media).await {
+        let cut = match self.cut(&note.note_type, word, timestamp, media).await {
             Ok(cut) => cut,
             Err(error) => return Attached::failed(media, error),
         };
@@ -377,7 +504,15 @@ struct Prepared {
 /// Cuts every cue's media in the background, in order, keeping clips already cut for the
 /// same video and format.
 pub fn prepare(source: &MediaSource, cues: Vec<TimeStampDto>) {
-    let MediaSource::LocalFile { video, ffmpeg_path, format, .. } = source else { return };
+    let (video, ffmpeg_path, format, with_frame) = match source {
+        MediaSource::LocalFile { video, ffmpeg_path, format, .. } => {
+            (video, ffmpeg_path, format, true)
+        }
+        MediaSource::Audiobook { audio: Some(audio), ffmpeg_path, format, .. } => {
+            (audio, ffmpeg_path, format, false)
+        }
+        _ => return,
+    };
     let mut prepared = PREPARED.lock().unwrap();
     let cutter = prepared
         .as_ref()
@@ -388,7 +523,7 @@ pub fn prepare(source: &MediaSource, cues: Vec<TimeStampDto>) {
         let cutter = cutter.clone();
         async move {
             for cue in cues {
-                let _ = cutter.clips(&cue).await;
+                let _ = cutter.clips(&cue, with_frame).await;
             }
         }
     });
@@ -410,8 +545,18 @@ pub async fn line_media(
     cue: &TimeStampDto,
     kind: LineMedia,
 ) -> Result<Option<String>, String> {
-    let MediaSource::LocalFile { video, ffmpeg_path, format, .. } = source else { return Ok(None) };
-    let clips = cutter_for(video, ffmpeg_path, format).clips(cue).await?;
+    let (video, ffmpeg_path, format, with_frame) = match source {
+        MediaSource::LocalFile { video, ffmpeg_path, format, .. } => {
+            (video, ffmpeg_path, format, true)
+        }
+        MediaSource::Audiobook { audio: Some(audio), ffmpeg_path, format, .. }
+            if matches!(kind, LineMedia::Audio) =>
+        {
+            (audio, ffmpeg_path, format, false)
+        }
+        _ => return Ok(None),
+    };
+    let clips = cutter_for(video, ffmpeg_path, format).clips(cue, with_frame).await?;
     let file = match kind {
         LineMedia::Frame => &clips.picture,
         LineMedia::Audio => &clips.audio,
@@ -473,10 +618,12 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn data_uri(extension: &str, base64: &str) -> String {
+pub(crate) fn data_uri(extension: &str, base64: &str) -> String {
     let mime = match extension {
         "jpg" => "image/jpeg",
         "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
         "mp3" => "audio/mpeg",
         "ogg" => "audio/ogg",
         _ => "application/octet-stream",
@@ -498,7 +645,7 @@ fn cutter_for(video: &Path, ffmpeg_path: &str, format: &MediaFormat) -> Arc<Cutt
         .unwrap_or_else(|| Arc::new(Cutter::new(video, ffmpeg_path, format)))
 }
 
-type CueKey = (u32, u32);
+type CueKey = (u32, u32, bool);
 
 /// Cuts each cue of one video once. The worker and the record step share it, so a cue the
 /// worker is still encoding is waited for rather than encoded twice.
@@ -531,11 +678,11 @@ impl Cutter {
         self.video == video && self.ffmpeg_path == ffmpeg_path && &self.format == format
     }
 
-    fn key(cue: &TimeStampDto) -> CueKey {
-        (cue.start_secs.to_bits(), cue.end_secs.to_bits())
+    fn key(cue: &TimeStampDto, with_frame: bool) -> CueKey {
+        (cue.start_secs.to_bits(), cue.end_secs.to_bits(), with_frame)
     }
 
-    async fn clips(&self, cue: &TimeStampDto) -> Result<Arc<Clips>, String> {
+    async fn clips(&self, cue: &TimeStampDto, with_frame: bool) -> Result<Arc<Clips>, String> {
         let tool = self
             .tool
             .get_or_try_init(|| {
@@ -552,7 +699,7 @@ impl Cutter {
             })
             .await?
             .clone();
-        let cell = self.clips.lock().unwrap().entry(Self::key(cue)).or_default().clone();
+        let cell = self.clips.lock().unwrap().entry(Self::key(cue, with_frame)).or_default().clone();
         let (video, format) = (self.video.clone(), self.format.clone());
         let range = (f64::from(cue.start_secs), f64::from(cue.end_secs));
         cell.get_or_try_init(|| async move {
@@ -561,7 +708,11 @@ impl Cutter {
                 let error = |e: yomine::core::YomineError| e.to_string();
                 Arc::new(Clips {
                     audio: ff.encode_audio(&video, info, range, &format).map_err(error),
-                    picture: ff.encode_frame(&video, info, range, &format).map_err(error),
+                    picture: if with_frame {
+                        ff.encode_frame(&video, info, range, &format).map_err(error)
+                    } else {
+                        Err("No video frame in audiobook mode".into())
+                    },
                 })
             })
             .await
@@ -573,7 +724,9 @@ impl Cutter {
 
     /// Drops a cue's clips so the next attempt cuts them again.
     fn forget(&self, cue: &TimeStampDto) {
-        self.clips.lock().unwrap().remove(&Self::key(cue));
+        let mut clips = self.clips.lock().unwrap();
+        clips.remove(&Self::key(cue, true));
+        clips.remove(&Self::key(cue, false));
     }
 }
 

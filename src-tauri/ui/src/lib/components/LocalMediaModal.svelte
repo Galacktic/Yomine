@@ -7,10 +7,11 @@
 	import * as ipc from '$lib/ipc';
 	import { defaultSettings, localMediaModalOpen, saveLocalMedia, settings } from '$lib/stores';
 
-	type Draft = Pick<ipc.SettingsData, 'media_format' | 'ffmpeg_path'>;
+	type Draft = Pick<ipc.SettingsData, 'media_format' | 'ffmpeg_path' | 'brave_api_key'>;
 	const fields = (s: ipc.SettingsData): Draft => ({
 		media_format: { ...s.media_format },
-		ffmpeg_path: s.ffmpeg_path
+		ffmpeg_path: s.ffmpeg_path,
+		brave_api_key: s.brave_api_key ?? ''
 	});
 	const form = settingsDraft<Draft>({
 		open: localMediaModalOpen,
@@ -23,7 +24,8 @@
 				max_width: 0,
 				max_height: 0
 			},
-			ffmpeg_path: ''
+			ffmpeg_path: '',
+			brave_api_key: ''
 		},
 		load: () => {
 			const s = $settings ?? $defaultSettings;
@@ -52,6 +54,11 @@
 	let ffmpegChecked = '';
 	let progress = $state<string | null>(null);
 	let downloadError = $state<string | null>(null);
+	let showBraveKey = $state(false);
+	let braveStatus = $state<{ kind: 'idle' | 'testing' | 'ok' | 'error'; message: string | null }>({
+		kind: 'idle',
+		message: null
+	});
 
 	$effect(() => {
 		if (!$localMediaModalOpen) return;
@@ -59,6 +66,8 @@
 			downloadError = null;
 			configuring = false;
 			customSize = false;
+			showBraveKey = false;
+			braveStatus = { kind: 'idle', message: null };
 		});
 		// After the draft has loaded the saved path.
 		void tick().then(checkFfmpeg);
@@ -111,8 +120,24 @@
 	}
 
 	async function save() {
-		if (await saveLocalMedia(draft.media_format, draft.ffmpeg_path.trim()))
+		if (
+			await saveLocalMedia(
+				draft.media_format,
+				draft.ffmpeg_path.trim(),
+				draft.brave_api_key.trim()
+			)
+		)
 			localMediaModalOpen.set(false);
+	}
+
+	async function testBrave() {
+		braveStatus = { kind: 'testing', message: 'Testing…' };
+		try {
+			await ipc.testBraveApiKey(draft.brave_api_key.trim());
+			braveStatus = { kind: 'ok', message: '✓ Brave Search API key works' };
+		} catch (error) {
+			braveStatus = { kind: 'error', message: String(error) };
+		}
 	}
 
 	function restoreDefault() {
@@ -276,6 +301,46 @@
 			</section>
 		</div>
 		{#if !valid}<p class="error">Enter times and sizes as whole numbers from 0 to 10000.</p>{/if}
+
+		<section aria-labelledby="audiobook-heading">
+			<h3 id="audiobook-heading">Audiobook word images (Brave Search API)</h3>
+			<div class="field">
+				<label for="brave-api-key">Brave Search API key</label>
+				<div class="input-row">
+					<input
+						id="brave-api-key"
+						type={showBraveKey ? 'text' : 'password'}
+						autocomplete="off"
+						spellcheck="false"
+						placeholder="Enter X-Subscription-Token…"
+						bind:value={draft.brave_api_key}
+						oninput={() => (braveStatus = { kind: 'idle', message: null })}
+					/><button
+						type="button"
+						class="quiet"
+						aria-pressed={showBraveKey}
+						onclick={() => (showBraveKey = !showBraveKey)}
+						>{showBraveKey ? 'Hide' : 'Show'} key</button
+					><button
+						type="button"
+						disabled={!draft.brave_api_key.trim() || braveStatus.kind === 'testing'}
+						onclick={testBrave}>Test</button
+					>
+				</div>
+			</div>
+			{#if braveStatus.message}
+				<p
+					class={braveStatus.kind === 'error' ? 'error' : braveStatus.kind === 'ok' ? 'ok hint' : 'hint'}
+					role="status"
+				>
+					{braveStatus.message}
+				</p>
+			{/if}
+			<p class="hint">
+				Used in Audiobook mode (mp3, m4b, etc.) to add word images. If no image is found for a
+				word, the card is created without one.
+			</p>
+		</section>
 	</div>
 
 	{#snippet footer()}

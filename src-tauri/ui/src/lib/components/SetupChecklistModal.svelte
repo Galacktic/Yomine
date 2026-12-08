@@ -87,10 +87,13 @@
 				action: openAnkiModal,
 				actionText: 'Setup Anki'
 			},
-			$miningMode === 'local'
+			$miningMode === 'local' || $miningMode === 'audiobook'
 				? {
 						title: 'ffmpeg found',
-						description: 'Cuts audio and screenshots from your videos',
+						description:
+							$miningMode === 'audiobook'
+								? 'Cuts sentence audio from your audiobooks'
+								: 'Cuts audio and screenshots from your videos',
 						status: s(st?.media_ready ?? false),
 						optional: false,
 						helpUrl: null,

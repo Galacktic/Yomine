@@ -56,7 +56,18 @@ pub struct NoteInfo {
     pub id: u64,
     pub note_type: String,
     pub fields: HashMap<String, String>,
+    /// Field names in Anki's note-type definition order (first = sort/duplicate field).
+    pub field_order: Vec<String>,
     pub cards: Vec<u64>,
+}
+
+/// Candidate note payload for AnkiConnect's `canAddNotesWithErrorDetail` duplicate check.
+pub struct DuplicateCheckNote {
+    pub deck: String,
+    pub model: String,
+    pub fields: HashMap<String, String>,
+    /// `"deck"` checks `deck` (and subdecks); `"collection"` checks all decks.
+    pub scope: &'static str,
 }
 
 pub struct NewNote {
@@ -243,6 +254,40 @@ impl Anki {
         }
     }
 
+    /// All deck names in the open Anki profile.
+    pub async fn decks(&self) -> Result<Vec<String>, AnkiError> {
+        ankiconnect::decks(self).await
+    }
+
+    /// Discovers unmapped note types that actually appear in `decks`.
+    pub async fn unmapped_note_types_in_decks(
+        &self,
+        decks: &[String],
+        mapped: &[String],
+    ) -> Result<Vec<String>, AnkiError> {
+        let base = deck_search_query(decks);
+        let mut excluded = mapped.to_vec();
+        let mut discovered = Vec::new();
+        for _ in 0..64 {
+            let mut query = base.clone();
+            for model in &excluded {
+                query.push_str(" -note:\"");
+                query.push_str(&model.replace('"', "\\\""));
+                query.push('"');
+            }
+            let ids = self.find_notes(&query).await?;
+            let Some(&first) = ids.first() else { break };
+            let Some(note) = self.notes(&[first]).await?.into_iter().next() else { break };
+            if excluded.iter().any(|m| m == &note.note_type) {
+                break;
+            }
+            excluded.push(note.note_type.clone());
+            discovered.push(note.note_type);
+        }
+        discovered.sort();
+        Ok(discovered)
+    }
+
     pub async fn sample_note(
         &self,
         note_type: &str,
@@ -331,6 +376,15 @@ impl Anki {
         }
     }
 
+    /// Checks each candidate note against Anki's duplicate rule (`true` = duplicate).
+    /// Backed by AnkiConnect's `canAddNotesWithErrorDetail`, matching how Yomitan checks.
+    pub async fn duplicate_checks(&self, notes: &[DuplicateCheckNote]) -> Result<Vec<bool>, AnkiError> {
+        if notes.is_empty() || self.tsunagi() {
+            return Ok(vec![false; notes.len()]);
+        }
+        ankiconnect::can_add_notes(self, notes).await
+    }
+
     /// Whether a create sent again with its key returns the first attempt's result instead
     /// of adding the note twice.
     pub fn can_resend_create(&self) -> bool {
@@ -398,5 +452,35 @@ impl Anki {
         } else {
             ankiconnect::select_card(self, card_id).await
         }
+    }
+}
+
+/// Anki search query matching notes in `decks`, or `deck:*` when `decks` is empty.
+pub(crate) fn deck_search_query(decks: &[String]) -> String {
+    let cleaned: Vec<String> = decks
+        .iter()
+        .map(|d| d.trim())
+        .filter(|d| !d.is_empty())
+        .map(|d| format!("deck:\"{}\"", d.replace('"', "\\\"")))
+        .collect();
+    match cleaned.len() {
+        0 => "deck:*".to_string(),
+        1 => cleaned.into_iter().next().unwrap(),
+        _ => format!("({})", cleaned.join(" OR ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deck_search_query;
+
+    #[test]
+    fn deck_query_handles_empty_single_and_multiple_decks() {
+        assert_eq!(deck_search_query(&[]), "deck:*");
+        assert_eq!(deck_search_query(&["Default".into()]), "deck:\"Default\"");
+        assert_eq!(
+            deck_search_query(&["Deck \"A\"".into(), "Deck B".into()]),
+            "(deck:\"Deck \\\"A\\\"\" OR deck:\"Deck B\")"
+        );
     }
 }

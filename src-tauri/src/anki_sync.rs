@@ -62,12 +62,15 @@ pub(crate) enum RefreshOutcome {
 /// Syncs, and refreshes the table live when the copy changed. `progress` shows the Anki
 /// spinner while it runs.
 pub(crate) async fn sync(app: &AppHandle, progress: bool) -> Result<(), String> {
-    let mapping =
-        app.state::<Mutex<AppState>>().lock().unwrap().settings.anki_model_mappings.clone();
+    let (mapping, decks) = {
+        let state = app.state::<Mutex<AppState>>();
+        let guard = state.lock().unwrap();
+        (guard.settings.anki_model_mappings.clone(), guard.settings.anki_decks.clone())
+    };
     if progress {
         let _ = app.emit(names::ANKI_STATUS, AnkiStatus { connected: true, fetching: true });
     }
-    let result = anki::sync::sync(&mapping).await;
+    let result = anki::sync::sync(&mapping, &decks).await;
     if progress {
         let connected = result.is_ok();
         let _ = app.emit(names::ANKI_STATUS, AnkiStatus { connected, fetching: false });
@@ -163,12 +166,15 @@ async fn apply_events(
                 NoteEvent::Deleted(ids) => deleted.extend(ids),
             }
         }
-        let mapping =
-            app.state::<Mutex<AppState>>().lock().unwrap().settings.anki_model_mappings.clone();
+        let (mapping, decks) = {
+            let state = app.state::<Mutex<AppState>>();
+            let guard = state.lock().unwrap();
+            (guard.settings.anki_model_mappings.clone(), guard.settings.anki_decks.clone())
+        };
         let result = if catch_up {
-            anki::sync::sync(&mapping).await
+            anki::sync::sync(&mapping, &decks).await
         } else if !changed.is_empty() || !deleted.is_empty() {
-            anki::sync::sync_changed(&mapping, &changed, &deleted).await
+            anki::sync::sync_changed(&mapping, &decks, &changed, &deleted).await
         } else {
             continue;
         };
@@ -243,7 +249,14 @@ pub(crate) async fn refresh(app: &AppHandle, mode: Refresh) -> Result<RefreshOut
             let keep = |t: &yomine::core::Term| {
                 ignored.contains(&t.lemma_form) || mined.contains(&t.lemma_form)
             };
-            refilter_known(base_terms, &shown, &known_lemmas, keep, &anki_state)
+            refilter_known(
+                base_terms,
+                &shown,
+                &known_lemmas,
+                keep,
+                &anki_state,
+                tools.mark_loanwords_known,
+            )
         }
     };
 

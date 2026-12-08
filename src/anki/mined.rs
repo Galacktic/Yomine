@@ -37,14 +37,48 @@ pub fn entry_key(expression: &str, reading: &str) -> String {
 }
 
 /// Every (term, reading) in the latest harvested collection as `entry_key`s; empty
-/// until one is harvested.
+/// until one is harvested. Also stores a bare-term marker (`\u{1}{term}`) for each card
+/// so entries with a blank reading on either side still match without colliding on homographs
+/// that both specify distinct readings.
 pub fn known_entry_keys() -> HashSet<String> {
     let vocab = db::with(|conn| db::anki::live_cards(conn, &db::anki::active_collection(conn)?))
         .unwrap_or_else(|e| {
             eprintln!("{e}");
             Vec::new()
         });
-    vocab.iter().map(|v| entry_key(&v.term, &v.reading)).collect()
+    known_keys_from_vocab(&vocab)
+}
+
+fn known_keys_from_vocab(vocab: &[super::Vocab]) -> HashSet<String> {
+    let mut keys = HashSet::with_capacity(vocab.len() * 2);
+    for v in vocab {
+        let key = entry_key(&v.term, &v.reading);
+        let term = normalize_japanese_text(strip_html(&v.term).trim());
+        keys.insert(key);
+        if !term.is_empty() {
+            keys.insert(format!("\u{1}{term}"));
+        }
+    }
+    keys
+}
+
+/// Checks whether `(expression, reading)` matches a synced card in `known`.
+pub fn is_known_entry(known: &HashSet<String>, expression: &str, reading: &str) -> bool {
+    let key = entry_key(expression, reading);
+    if known.contains(&key) {
+        return true;
+    }
+    let norm_expr = normalize_japanese_text(strip_html(expression).trim());
+    if norm_expr.is_empty() {
+        return false;
+    }
+    // Card in Anki had no reading stored -> match expression-only entries.
+    if known.contains(&format!("{norm_expr}\u{0}")) {
+        return true;
+    }
+    // Lookup entry itself had no reading -> match any card with that expression.
+    let norm_read = normalize_japanese_text(&strip_html(reading).filter_kana());
+    norm_read.is_empty() && known.contains(&format!("\u{1}{norm_expr}"))
 }
 
 /// Records a note Yomine created; its sentence counts as mined even without a
@@ -279,5 +313,18 @@ mod tests {
             unrecorded.mined_from(&["猫だ", "犬 だ", "<b>鳥</b>だ"]).iter().map(|n| n.1).collect();
         notes.sort();
         assert_eq!(notes, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn blank_reading_matches_without_colliding_homographs() {
+        let vocab = vec![
+            super::super::Vocab { term: "一つ".into(), reading: String::new(), card_id: Some(1), interval: Some(1.0) },
+            super::super::Vocab { term: "日本".into(), reading: "にほん".into(), card_id: Some(2), interval: Some(1.0) },
+        ];
+        let known = known_keys_from_vocab(&vocab);
+        assert!(is_known_entry(&known, "一つ", "ひとつ"));
+        assert!(is_known_entry(&known, "日本", "にほん"));
+        assert!(!is_known_entry(&known, "日本", "にっぽん"));
+        assert!(is_known_entry(&known, "日本", ""));
     }
 }

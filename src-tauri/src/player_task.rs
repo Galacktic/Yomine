@@ -159,13 +159,14 @@ fn current_status(player: &PlayerManager) -> PlayerStatus {
     let has_clients = player.asbplayer_connected();
     let mode = match player.mode {
         MiningMode::Local => "local",
+        MiningMode::Audiobook => "audiobook",
         MiningMode::Asbplayer => "asbplayer",
     };
     // Include the server's own state so the asbplayer dot can show
     // Starting/Error/Stopped, not just "waiting".
     let server = match player.mode {
         MiningMode::Asbplayer => player.ws.get_server_state(),
-        MiningMode::Local => ServerState::Stopped,
+        MiningMode::Local | MiningMode::Audiobook => ServerState::Stopped,
     };
     let (server_state, server_error) = match server {
         ServerState::Running => ("running", None),

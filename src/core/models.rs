@@ -221,6 +221,11 @@ pub struct Term {
 }
 
 impl Term {
+    /// Whether UniDic/JMdict marked this term as a katakana loanword (外来語).
+    pub fn is_loanword(&self) -> bool {
+        self.auto_skip.loan_source().is_some()
+    }
+
     //Generate a phrase from a slice of terms
     pub fn from_slice(terms: &[Term]) -> Self {
         let full_segment = terms.iter().map(|t| t.full_segment.as_str()).collect::<String>();

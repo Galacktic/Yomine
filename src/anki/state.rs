@@ -93,8 +93,10 @@ impl AnkiState {
                 continue;
             }
             let normalized = normalize_japanese_text(form);
-            if let Some(card) =
-                self.cards_read_as(reading).find(|v| normalize_japanese_text(&v.term) == normalized)
+            if let Some(card) = self
+                .cards_read_as(reading)
+                .chain(self.cards_spelled(form).filter(|v| v.reading.is_empty()))
+                .find(|v| normalize_japanese_text(&v.term) == normalized)
             {
                 return MatchResult::Known { card, evidence };
             }
@@ -123,6 +125,37 @@ impl AnkiState {
                 | POS::Adverb
         ) && !promoted
         {
+            if let Some(lexeme) = lexeme.filter(|_| {
+                matches!(
+                    pos,
+                    POS::Pronoun
+                        | POS::Conjunction
+                        | POS::Interjection
+                        | POS::Determiner
+                        | POS::Expression
+                )
+            }) {
+                let normalized_reading = normalize_japanese_text(reading);
+                let canonical_lexeme = crate::segmentation::lexeme_resolver::documented_alias(
+                    lexeme_name(lexeme),
+                    &normalized_reading,
+                )
+                .unwrap_or(lexeme_name(lexeme));
+                if let Some(card) = self.cards_read_as(reading).find(|card| {
+                    crate::dictionary::jmdict_lexicon::word_type(&card.term)
+                        .is_none_or(|wt| wt == *pos)
+                        && (crate::segmentation::lexeme_resolver::documented_alias(
+                            &card.term,
+                            &normalized_reading,
+                        )
+                        .unwrap_or(&card.term)
+                            == canonical_lexeme
+                            || self.frequency_manager.lexeme_of(&card.term, reading).as_deref()
+                                == Some(lexeme))
+                }) {
+                    return MatchResult::Known { card, evidence: MatchEvidence::Lexeme };
+                }
+            }
             return MatchResult::Unmatched;
         }
         let preference = crate::dictionary::kana_preference::preference(reading, pos);
@@ -254,10 +287,38 @@ impl AnkiState {
                     .map_or(MatchResult::Unmatched, |card| MatchResult::Possible { card });
             }
             ExpressionSelection::Unresolved => {
+                let has_jmdict_reading = |term: &str| {
+                    crate::dictionary::jmdict_lexicon::readings(term)
+                        .into_iter()
+                        .any(|r| normalize_japanese_text(r) == normalized_reading)
+                };
+                let usually_kana = crate::dictionary::jmdict_lexicon::is_word(&normalized_reading);
                 if surface.is_kana() {
+                    if usually_kana {
+                        let mut matching = cards.iter().copied().filter(|card| {
+                            !card.term.as_str().is_kana() && has_jmdict_reading(&card.term)
+                        });
+                        if let (Some(card), None) = (matching.next(), matching.next()) {
+                            if !contradicts_lexeme(card) {
+                                return MatchResult::Known {
+                                    card,
+                                    evidence: MatchEvidence::SameEntry,
+                                };
+                            }
+                        }
+                    }
                     return cards
                         .first()
                         .map_or(MatchResult::Unmatched, |card| MatchResult::Possible { card });
+                }
+                if !citation.is_kana() && usually_kana && has_jmdict_reading(citation) {
+                    if let Some(card) = cards
+                        .iter()
+                        .copied()
+                        .find(|card| card.term.as_str().is_kana() && !contradicts_lexeme(card))
+                    {
+                        return MatchResult::Known { card, evidence: MatchEvidence::SameEntry };
+                    }
                 }
             }
         }
@@ -291,7 +352,7 @@ impl AnkiState {
             ),
             _ => return None,
         };
-        if !form.chars().any(is_kanji_char) || reading.is_empty() {
+        if (!form.chars().any(is_kanji_char) && form.chars().count() < 2) || reading.is_empty() {
             return None;
         }
         let paired = self.classify(&form, &reading, &form, &reading, &pos, false, None);
@@ -311,6 +372,24 @@ impl AnkiState {
         if matches!(result, MatchResult::Unmatched) {
             if let Some(paired) = self.classify_suru_pair(term) {
                 return paired;
+            }
+            if term.part_of_speech == crate::segmentation::word::POS::AdjectivalNoun
+                && !term.lemma_form.is_empty()
+            {
+                for suffix in ["だ", "な"] {
+                    let suffixed = format!("{}{}", term.lemma_form, suffix);
+                    let suffixed_reading = format!("{}{}", term.lemma_reading, suffix);
+                    let matched = self
+                        .cards_spelled(&suffixed)
+                        .find(|c| {
+                            c.reading.is_empty()
+                                || normalize_japanese_text(&c.reading)
+                                    == normalize_japanese_text(&suffixed_reading)
+                        });
+                    if let Some(card) = matched {
+                        return MatchResult::Known { card, evidence: MatchEvidence::Citation };
+                    }
+                }
             }
         }
         if !matches!(result, MatchResult::Unmatched)
@@ -628,6 +707,7 @@ mod classification_tests {
             &known_before,
             |t| t.lemma_form == "猫",
             &anki,
+            false,
         );
         let lemmas =
             |terms: &[Term]| terms.iter().map(|t| t.lemma_form.clone()).collect::<Vec<_>>();
@@ -974,5 +1054,37 @@ mod classification_tests {
             assert_eq!(known, expected, "{surface}");
             assert_eq!(anki.term_stats(&input).0, expected.is_some(), "{surface}");
         }
+    }
+
+    #[test]
+    fn blank_reading_kana_suru_adjectival_and_jmdict_variants_match() {
+        let manager = Arc::new(FrequencyManager::from_dictionaries(vec![]));
+        let anki = state(
+            manager.clone(),
+            &[
+                ("猫", ""),
+                ("びっくりする", "びっくりする"),
+                ("静かだ", "しずかだ"),
+                ("綺麗", "きれい"),
+            ],
+        );
+        assert!(anki.term_stats(&term("猫", "ねこ")).0);
+
+        let mut bikkuri = term("びっくり", "びっくり");
+        bikkuri.part_of_speech = POS::SuruVerb;
+        assert!(anki.term_stats(&bikkuri).0);
+
+        let mut shizuka = term("静か", "しずか");
+        shizuka.part_of_speech = POS::AdjectivalNoun;
+        assert!(anki.term_stats(&shizuka).0);
+
+        let mut kirei = term("きれい", "きれい");
+        kirei.part_of_speech = POS::AdjectivalNoun;
+        assert!(anki.term_stats(&kirei).0);
+
+        let reverse_kirei = state(manager, &[("きれい", "きれい")]);
+        let mut kanji_kirei = term("綺麗", "きれい");
+        kanji_kirei.part_of_speech = POS::AdjectivalNoun;
+        assert!(reverse_kirei.term_stats(&kanji_kirei).0);
     }
 }

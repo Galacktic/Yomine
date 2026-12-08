@@ -44,6 +44,8 @@ use crate::{
 };
 
 pub const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "avi", "webm", "mov", "m4v", "ts"];
+pub const AUDIO_EXTENSIONS: &[&str] =
+    &["mp3", "m4b", "m4a", "ogg", "opus", "flac", "wav", "aac", "wma"];
 const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -76,6 +78,14 @@ pub fn other_languages(choices: &[SubtitleChoice]) -> Vec<String> {
 
 pub fn is_video(path: &Path) -> bool {
     extension(path).is_some_and(|e| VIDEO_EXTENSIONS.contains(&e.as_str()))
+}
+
+pub fn is_audio(path: &Path) -> bool {
+    extension(path).is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.as_str()))
+}
+
+pub fn is_media(path: &Path) -> bool {
+    is_video(path) || is_audio(path)
 }
 
 fn extension(path: &Path) -> Option<String> {
@@ -201,12 +211,12 @@ fn sidecar_tag<'a>(stem: &str, path: &'a Path) -> Option<&'a str> {
     }
 }
 
-/// The video beside a subtitle file whose name it starts with, the longest where several do.
+/// The video or audio file beside a subtitle file whose name it starts with, the longest where several do.
 pub fn sibling_video(subtitle: &Path) -> Option<PathBuf> {
     std::fs::read_dir(subtitle.parent()?)
         .ok()?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| is_video(path))
+        .filter(|path| is_media(path))
         .filter_map(|path| {
             let stem = path.file_stem()?.to_str()?;
             sidecar_tag(stem, subtitle).map(|_| (stem.len(), path.clone()))
@@ -215,7 +225,7 @@ pub fn sibling_video(subtitle: &Path) -> Option<PathBuf> {
         .map(|(_, path)| path)
 }
 
-/// A folder's videos, and its Japanese or untagged subtitle files that no video there pairs
+/// A folder's videos/audio files, and its Japanese or untagged subtitle files that no media there pairs
 /// with: what opening one of its episodes would load.
 pub fn episodes_in(dir: &Path) -> Vec<(PathBuf, Metadata)> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
@@ -225,10 +235,10 @@ pub fn episodes_in(dir: &Path) -> Vec<(PathBuf, Metadata)> {
         .filter_map(Result::ok)
         .filter_map(|e| e.metadata().ok().filter(Metadata::is_file).map(|meta| (e.path(), meta)))
         .collect();
-    let videos: Vec<&str> = files
+    let media: Vec<&str> = files
         .iter()
         .map(|(path, _)| path)
-        .filter(|path| is_video(path))
+        .filter(|path| is_media(path))
         .filter_map(|path| path.file_stem()?.to_str())
         .collect();
     let unpaired_japanese = |path: &Path| {
@@ -237,10 +247,10 @@ pub fn episodes_in(dir: &Path) -> Vec<(PathBuf, Metadata)> {
         }
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { return false };
         let (language, _) = tag_language(&stem[strip_language_tag(stem).len()..]);
-        !videos.iter().any(|video| sidecar_tag(video, path).is_some())
+        !media.iter().any(|m| sidecar_tag(m, path).is_some())
             && (language.is_none() || is_japanese(language.as_deref()))
     };
-    files.iter().filter(|(path, _)| is_video(path) || unpaired_japanese(path)).cloned().collect()
+    files.iter().filter(|(path, _)| is_media(path) || unpaired_japanese(path)).cloned().collect()
 }
 
 /// Whether a Japanese or untagged subtitle file sits beside the video.
@@ -264,8 +274,8 @@ pub fn has_minable_track(video: &Path, ffmpeg: &Ffmpeg) -> Result<bool, YomineEr
     Ok(tracks.iter().any(|t| is_candidate(t) && t.path.is_some()))
 }
 
-/// The videos among `paths`, each folder standing for the videos at its top level, in
-/// natural order ("ep2" before "ep10").
+/// The videos and audio files among `paths`, each folder standing for the media at its top level,
+/// in natural order ("ep2" before "ep10").
 pub fn videos_in(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut videos: Vec<PathBuf> = paths
         .iter()
@@ -273,7 +283,7 @@ pub fn videos_in(paths: &[PathBuf]) -> Vec<PathBuf> {
             Ok(entries) => entries.filter_map(|entry| entry.ok().map(|e| e.path())).collect(),
             Err(_) => vec![path.clone()],
         })
-        .filter(|path| path.is_file() && is_video(path))
+        .filter(|path| path.is_file() && is_media(path))
         .collect();
     videos.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
     videos.dedup();

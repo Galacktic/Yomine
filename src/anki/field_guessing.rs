@@ -197,8 +197,15 @@ pub fn guess_field_mappings(
     let mut best_term = None;
     let mut best_reading = None;
     let mut term_index = None;
+    let is_furigana = |name: &str| {
+        let n = norm(name);
+        n.contains("furigana") || n.contains("ruby")
+    };
 
     for (field_index, field_name) in available_fields.iter().enumerate() {
+        if is_furigana(field_name) {
+            continue;
+        }
         if let Some(field_value) = sample_note.get(field_name) {
             let trimmed_value = field_value.trim();
             if trimmed_value.is_empty() {
@@ -219,6 +226,9 @@ pub fn guess_field_mappings(
     }
 
     for (field_index, field_name) in available_fields.iter().enumerate() {
+        if is_furigana(field_name) {
+            continue;
+        }
         if let Some(field_value) = sample_note.get(field_name) {
             let trimmed_value = field_value.trim();
             if trimmed_value.is_empty() {
@@ -239,6 +249,27 @@ pub fn guess_field_mappings(
                 }
             }
         }
+    }
+
+    if best_term.is_none() {
+        const TERM_NAMES: &[&str] =
+            &["vocabularykanji", "expression", "word", "term", "vocab", "kanji", "front"];
+        best_term = TERM_NAMES
+            .iter()
+            .find_map(|target| available_fields.iter().find(|f| norm(f) == *target).cloned());
+    }
+    if best_reading.is_none() {
+        const READING_NAMES: &[&str] = &[
+            "vocabularykana",
+            "expressionreading",
+            "wordreading",
+            "reading",
+            "kana",
+            "pronunciation",
+        ];
+        best_reading = READING_NAMES
+            .iter()
+            .find_map(|target| available_fields.iter().find(|f| norm(f) == *target).cloned());
     }
 
     (best_term, best_reading)

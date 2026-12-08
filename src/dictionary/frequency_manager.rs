@@ -497,16 +497,87 @@ fn save_cached_dict(dict: &FrequencyDictionary, cache_path: &Path) -> Result<(),
     Ok(())
 }
 
+const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+
 fn extract_zip(zip_path: &Path, extract_to: &Path) -> Result<(), YomineError> {
+    extract_zip_with_limit(zip_path, extract_to, MAX_ZIP_UNCOMPRESSED_BYTES)
+}
+
+/// Extract `zip_path` into `extract_to` safely via a staging directory so
+/// partial failures never leave a half-extracted folder behind, while blocking
+/// path traversal (`..`), symlinks, and oversized zip-bomb payloads.
+fn extract_zip_with_limit(
+    zip_path: &Path,
+    extract_to: &Path,
+    max_total_bytes: u64,
+) -> Result<(), YomineError> {
     let file = File::open(zip_path)
         .map_err(|e| YomineError::Custom(format!("Failed to open zip file: {}", e)))?;
-    let mut archive = ZipArchive::new(file)
+    let mut archive = ZipArchive::new(BufReader::new(file))
         .map_err(|e| YomineError::Custom(format!("Failed to read zip archive: {}", e)))?;
-    archive
-        .extract(extract_to)
-        .map_err(|e| YomineError::Custom(format!("Failed to extract zip: {}", e)))?;
 
-    Ok(())
+    let parent = extract_to.parent().ok_or_else(|| {
+        YomineError::Custom(format!("Invalid extraction destination: {}", extract_to.display()))
+    })?;
+    fs::create_dir_all(parent)?;
+    let name = extract_to
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dict".to_string());
+    let staging = parent.join(format!(".{name}.extracting-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).map_err(|e| {
+        YomineError::Custom(format!("Failed to create extraction directory: {}", e))
+    })?;
+
+    let outcome: Result<(), YomineError> = (|| {
+        let mut total_written: u64 = 0;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| {
+                YomineError::Custom(format!("Failed to read zip entry {i}: {e}"))
+            })?;
+            if entry.is_symlink() {
+                return Err(YomineError::Custom(format!(
+                    "Refusing symlink entry in zip archive: {}",
+                    entry.name()
+                )));
+            }
+            let Some(rel_path) = entry.enclosed_name() else {
+                return Err(YomineError::Custom(format!(
+                    "Refusing unsafe path in zip archive: {}",
+                    entry.name()
+                )));
+            };
+            let out_path = staging.join(rel_path);
+            if entry.is_dir() {
+                fs::create_dir_all(&out_path)?;
+                continue;
+            }
+            if let Some(dir) = out_path.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            let remaining = max_total_bytes.saturating_sub(total_written);
+            let mut out = File::create(&out_path)?;
+            let copied = std::io::copy(&mut entry.by_ref().take(remaining + 1), &mut out)?;
+            total_written = total_written.saturating_add(copied);
+            if total_written > max_total_bytes {
+                return Err(YomineError::Custom(format!(
+                    "Zip archive exceeds {} byte extraction limit",
+                    max_total_bytes
+                )));
+            }
+        }
+        if extract_to.exists() {
+            fs::remove_dir_all(extract_to)?;
+        }
+        fs::rename(&staging, extract_to)?;
+        Ok(())
+    })();
+
+    if outcome.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    outcome
 }
 
 fn ensure_default_frequency_dict(
@@ -604,9 +675,6 @@ pub fn process_frequency_dictionaries(
             let extract_dir =
                 dir_path.join(path.file_stem().unwrap_or_default().to_string_lossy().as_ref());
             if !extract_dir.exists() {
-                fs::create_dir_all(&extract_dir).map_err(|e| {
-                    YomineError::Custom(format!("Failed to create extraction directory: {}", e))
-                })?;
                 extract_zip(&path, &extract_dir)?;
             }
         }
@@ -817,5 +885,41 @@ mod batch_tests {
         assert_eq!(manager.majority_reading("お誘い"), None);
         assert!(manager.get_harmonic_frequency_for_pair("お誘い", "おさそい").is_none());
         assert!(manager.terms_with_reading_from_all_dictionaries("おさそい").is_empty());
+    }
+
+    #[test]
+    fn extract_zip_blocks_traversal_and_size_limit_cleanly() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = std::env::temp_dir().join(format!("yomine-zip-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Path traversal / unsafe name fails and leaves no destination dir.
+        let traversal_zip = dir.join("traversal.zip");
+        {
+            let mut w = zip::ZipWriter::new(File::create(&traversal_zip).unwrap());
+            w.start_file("../escape.txt", SimpleFileOptions::default()).unwrap();
+            w.write_all(b"evil").unwrap();
+            w.finish().unwrap();
+        }
+        let dest_traversal = dir.join("out_traversal");
+        assert!(extract_zip_with_limit(&traversal_zip, &dest_traversal, 1024).is_err());
+        assert!(!dest_traversal.exists());
+
+        // 2. Oversized uncompressed payload hits the limit and leaves no destination dir.
+        let bomb_zip = dir.join("bomb.zip");
+        {
+            let mut w = zip::ZipWriter::new(File::create(&bomb_zip).unwrap());
+            w.start_file("big.json", SimpleFileOptions::default()).unwrap();
+            w.write_all(&[b'A'; 200]).unwrap();
+            w.finish().unwrap();
+        }
+        let dest_bomb = dir.join("out_bomb");
+        assert!(extract_zip_with_limit(&bomb_zip, &dest_bomb, 64).is_err());
+        assert!(!dest_bomb.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

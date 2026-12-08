@@ -147,13 +147,17 @@ async fn pick_path(
 #[tauri::command]
 pub async fn open_file_dialog(app: AppHandle) -> Result<Vec<String>, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let all_exts = [
+        SourceFileType::supported_extensions(),
+        subtitles::VIDEO_EXTENSIONS,
+        subtitles::AUDIO_EXTENSIONS,
+    ]
+    .concat();
     app.dialog()
         .file()
-        .add_filter(
-            "Videos, subtitles & text",
-            &[SourceFileType::supported_extensions(), subtitles::VIDEO_EXTENSIONS].concat(),
-        )
+        .add_filter("Videos, audiobooks, subtitles & text", &all_exts)
         .add_filter("Videos", subtitles::VIDEO_EXTENSIONS)
+        .add_filter("Audiobooks & audio", subtitles::AUDIO_EXTENSIONS)
         .add_filter("Subtitles & text", SourceFileType::supported_extensions())
         .pick_files(move |paths| {
             let _ = tx.send(paths);
@@ -229,13 +233,16 @@ fn epub_history(path: &str) -> Vec<usize> {
     })
 }
 
-/// Video picker for the MPV launcher (issue #89).
+/// Video / audio picker for local & audiobook pairing and the MPV launcher (issue #89).
 #[tauri::command]
 pub async fn open_video_dialog(app: AppHandle) -> Result<Option<String>, String> {
+    let media_exts = [subtitles::VIDEO_EXTENSIONS, subtitles::AUDIO_EXTENSIONS].concat();
     pick_path(
         app.dialog()
             .file()
-            .add_filter("Video", &["mkv", "mp4", "avi", "webm", "mov", "m4v", "ts"])
+            .add_filter("Video & audio", &media_exts)
+            .add_filter("Videos", subtitles::VIDEO_EXTENSIONS)
+            .add_filter("Audiobooks & audio", subtitles::AUDIO_EXTENSIONS)
             .add_filter("All files", &["*"]),
     )
     .await

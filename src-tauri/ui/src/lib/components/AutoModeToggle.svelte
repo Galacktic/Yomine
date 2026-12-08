@@ -32,7 +32,11 @@
 		return `every term scoring at least ${prefs.min_score}`;
 	});
 	const newVideo = $derived(
-		$miningMode === 'local' ? 'a video opens' : 'asbplayer opens a new video'
+		$miningMode === 'local'
+			? 'a video opens'
+			: $miningMode === 'audiobook'
+				? 'an audiobook opens'
+				: 'asbplayer opens a new video'
 	);
 	const descriptions = $derived<Record<AutoMode, string>>({
 		off: `Nothing happens when ${newVideo}.`,

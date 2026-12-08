@@ -4,6 +4,7 @@ use std::path::Path;
 
 use tauri::ipc::Channel;
 use yomine::media::{
+    brave,
     download,
     ffmpeg,
 };
@@ -45,4 +46,9 @@ pub async fn install_ffmpeg(progress: Channel<LoadingMessage>) -> Result<String,
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
     Ok(path.display().to_string())
+}
+
+#[tauri::command]
+pub async fn test_brave_api_key(api_key: String) -> Result<(), String> {
+    brave::test_key(&api_key).await
 }

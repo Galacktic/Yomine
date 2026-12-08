@@ -1,7 +1,11 @@
 //! yomitan-api client (github.com/yomidevs/yomitan-api, issue #105): the
 //! user's own Yomitan config supplies deck/model/templates for mined cards.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::LazyLock,
+    time::Duration,
+};
 
 use serde::Deserialize;
 use wana_kana::ConvertJapanese;
@@ -60,13 +64,48 @@ struct TermEntries {
     dictionary_entries: Vec<TermDictionaryEntry>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct TermTag {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    content: Vec<String>,
+}
+
+impl TermTag {
+    fn is_loanword(&self) -> bool {
+        self.name.eq_ignore_ascii_case("gai")
+            || self.content.iter().any(|c| {
+                let lower = c.to_ascii_lowercase();
+                c.contains("外来語")
+                    || lower.contains("gairaigo")
+                    || lower.contains("loanword")
+            })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TermDefinition {
+    #[serde(default)]
+    tags: Vec<TermTag>,
+}
+
 #[derive(Debug, Deserialize)]
 struct TermDictionaryEntry {
     #[serde(default)]
     headwords: Vec<Headword>,
+    #[serde(default)]
+    definitions: Vec<TermDefinition>,
     /// The entry's dictionary's place in the user's Yomitan order.
     #[serde(default, rename = "dictionaryIndex")]
     dictionary_index: usize,
+}
+
+impl TermDictionaryEntry {
+    fn has_loanword_tag(&self) -> bool {
+        self.headwords.iter().any(|h| h.tags.iter().any(TermTag::is_loanword))
+            || self.definitions.iter().any(|d| d.tags.iter().any(TermTag::is_loanword))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,6 +116,19 @@ struct Headword {
     reading: String,
     #[serde(default)]
     sources: Vec<HeadwordSource>,
+    #[serde(default)]
+    tags: Vec<TermTag>,
+}
+
+/// Returns a per-entry flag indicating whether Yomitan tagged that entry with
+/// `gai` / 外来語 (`loanword`) in `headwords[].tags` or `definitions[].tags`.
+pub async fn loanword_entry_flags(base_url: &str, text: &str) -> Vec<bool> {
+    let Ok(entries) =
+        post::<TermEntries>(base_url, "termEntries", serde_json::json!({ "term": text })).await
+    else {
+        return Vec::new();
+    };
+    entries.dictionary_entries.iter().map(TermDictionaryEntry::has_loanword_tag).collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -188,14 +240,20 @@ fn choose_entry(
     EntryChoice::Entry(chosen.unwrap_or(first))
 }
 
+static YOMITAN_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("reqwest client builder")
+});
+
 async fn post<T: for<'de> Deserialize<'de>>(
     base_url: &str,
     path: &str,
     body: serde_json::Value,
 ) -> Result<T, YomineError> {
     let url = format!("{}/{}", base_url.trim_end_matches('/'), path);
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build()?;
-    let response = client.post(&url).json(&body).send().await?;
+    let response = YOMITAN_CLIENT.post(&url).json(&body).send().await?.error_for_status()?;
     Ok(response.json().await?)
 }
 
@@ -354,7 +412,9 @@ mod tests {
                 term: term.into(),
                 reading: reading.into(),
                 sources: vec![HeadwordSource { original_text: matched.into() }],
+                tags: Vec::new(),
             }],
+            definitions: Vec::new(),
             dictionary_index: 0,
         }
     }
@@ -469,5 +529,29 @@ mod tests {
         let rendered = HashMap::from([("expression".into(), "犬".into())]);
         let fields = assemble_fields(&f, &rendered, None);
         assert_eq!(fields["Odd"], "犬 {oops");
+    }
+
+    #[test]
+    fn loanword_tags_match_gai_and_gairaigo_descriptions() {
+        let json = r#"{
+            "dictionaryEntries": [
+                {
+                    "headwords": [{
+                        "term": "テレビ",
+                        "reading": "てれび",
+                        "tags": [{ "name": "gai", "content": ["common loanword (gairaigo・外来語)"] }]
+                    }],
+                    "definitions": []
+                },
+                {
+                    "headwords": [{ "term": "猫", "reading": "ねこ", "tags": [] }],
+                    "definitions": [{ "tags": [{ "name": "n", "content": ["noun"] }] }]
+                }
+            ]
+        }"#;
+        let parsed: TermEntries = serde_json::from_str(json).unwrap();
+        let flags: Vec<bool> =
+            parsed.dictionary_entries.iter().map(TermDictionaryEntry::has_loanword_tag).collect();
+        assert_eq!(flags, vec![true, false]);
     }
 }

@@ -14,7 +14,12 @@
 
 	type Draft = Pick<
 		ipc.SettingsData,
-		'anki_connection' | 'anki_model_mappings' | 'anki_interval' | 'yomitan_url'
+		| 'anki_connection'
+		| 'anki_model_mappings'
+		| 'anki_decks'
+		| 'anki_interval'
+		| 'mark_loanwords_known'
+		| 'yomitan_url'
 	>;
 	type Phase = 'idle' | 'loading' | 'ready' | 'failed';
 	type AnkiProbe = {
@@ -41,7 +46,9 @@
 					}
 				])
 			),
+			anki_decks: [...(s.anki_decks ?? [])],
 			anki_interval: s.anki_interval,
+			mark_loanwords_known: Boolean(s.mark_loanwords_known),
 			yomitan_url: s.yomitan_url
 		};
 	}
@@ -51,7 +58,9 @@
 		initial: {
 			anki_connection: { host: '', port: 0, api_key: '' },
 			anki_model_mappings: {},
+			anki_decks: [],
 			anki_interval: 0,
+			mark_loanwords_known: false,
 			yomitan_url: ''
 		}
 	});
@@ -81,6 +90,8 @@
 	let catalogPhase = $state<Phase>('idle');
 	let catalogError = $state<string | null>(null);
 	let models = $state<ipc.AnkiModelInfo[]>([]);
+	let decks = $state<string[]>([]);
+	let unmappedDeckModels = $state<string[]>([]);
 	let samples = $state<Record<string, ipc.SampleNote>>({});
 	let sampleErrors = $state<Record<string, string>>({});
 	let catalogConnection = '';
@@ -175,6 +186,8 @@
 	function clearCatalog() {
 		adding = false;
 		models = [];
+		decks = [];
+		unmappedDeckModels = [];
 		samples = {};
 		sampleErrors = {};
 		catalogPhase = 'idle';
@@ -247,18 +260,75 @@
 		catalogPhase = 'loading';
 		catalogError = null;
 		try {
-			const result = await ipc.listAnkiModels(connection);
+			const [modelList, deckList] = await Promise.all([
+				ipc.listAnkiModels(connection),
+				ipc.listAnkiDecks(connection).catch(() => [] as string[])
+			]);
 			if (generation !== ankiGeneration) return;
-			models = result;
+			models = modelList;
+			decks = deckList;
 			modelIndex = 0;
 			catalogConnection = JSON.stringify(connection);
 			catalogPhase = 'ready';
 			if (editingModel) void loadSample(editingModel);
 			void loadSamples();
+			void scanDeckNoteTypes();
 		} catch (error) {
 			if (generation !== ankiGeneration) return;
 			catalogPhase = 'failed';
 			catalogError = String(error);
+		}
+	}
+
+	async function scanDeckNoteTypes() {
+		if (catalogPhase !== 'ready') {
+			unmappedDeckModels = [];
+			return;
+		}
+		const generation = ankiGeneration;
+		const selectedDecks = [...draft.anki_decks];
+		const mapped = Object.keys(draft.anki_model_mappings);
+		try {
+			const found = await ipc.listDeckNoteTypes(
+				{ ...draft.anki_connection },
+				selectedDecks,
+				mapped
+			);
+			if (generation !== ankiGeneration) return;
+			unmappedDeckModels = found.filter((name) => !draft.anki_model_mappings[name]);
+		} catch {
+			if (generation === ankiGeneration) unmappedDeckModels = [];
+		}
+	}
+
+	const allDecks = $derived([...new Set([...decks, ...draft.anki_decks])].sort());
+
+	function toggleDeck(deck: string) {
+		if (draft.anki_decks.includes(deck)) {
+			draft.anki_decks = draft.anki_decks.filter((d) => d !== deck);
+		} else {
+			draft.anki_decks = [...draft.anki_decks, deck];
+		}
+		void scanDeckNoteTypes();
+	}
+
+	function clearDecks() {
+		draft.anki_decks = [];
+		void scanDeckNoteTypes();
+	}
+
+	async function addAllDeckModels() {
+		const toAdd = [...unmappedDeckModels];
+		unmappedDeckModels = [];
+		for (const name of toAdd) {
+			if (!draft.anki_model_mappings[name] && models.some((m) => m.name === name)) {
+				draft.anki_model_mappings[name] = emptyMapping();
+		unmappedDeckModels = unmappedDeckModels.filter((m) => m !== name);
+				detecting = new Set(detecting).add(name);
+				await loadSample(name, true);
+				detecting.delete(name);
+				detecting = new Set(detecting);
+			}
 		}
 	}
 
@@ -460,6 +530,7 @@
 		if (!availableModels.some((model) => model.name === name)) return;
 		if (removed?.name === name) removed = null;
 		draft.anki_model_mappings[name] = emptyMapping();
+		unmappedDeckModels = unmappedDeckModels.filter((m) => m !== name);
 		modelSearch = '';
 		modelIndex = 0;
 		adding = false;
@@ -490,6 +561,7 @@
 		delete draft.anki_model_mappings[name];
 		editingModel = null;
 		stopAudio();
+		void scanDeckNoteTypes();
 	}
 
 	function fieldOptions(name: string, value: string | null | undefined) {
@@ -606,7 +678,9 @@
 			snapshot.anki_connection.host = snapshot.anki_connection.host.trim();
 			await saveAnkiSettings(
 				snapshot.anki_model_mappings,
+				snapshot.anki_decks,
 				snapshot.anki_interval,
+				snapshot.mark_loanwords_known,
 				snapshot.yomitan_url.trim(),
 				snapshot.anki_connection
 			);
@@ -1048,6 +1122,52 @@
 								}}>Undo</button
 							>
 						</div>{/if}
+					{#if unmappedDeckModels.length > 0}
+						<div class="deck-models-notice">
+							<span class="hint">
+								Found {unmappedDeckModels.length} unconfigured note
+								{unmappedDeckModels.length === 1 ? 'type' : 'types'} in
+								{draft.anki_decks.length ? 'selected decks' : 'Anki'}:
+								<strong>{unmappedDeckModels.join(', ')}</strong>
+							</span>
+							<button type="button" class="quiet" onclick={addAllDeckModels}>+ Add all</button>
+						</div>
+					{/if}
+				</section>
+				<section aria-labelledby="anki-decks-heading">
+					<div class="heading-row">
+						<h3 id="anki-decks-heading">Decks to check</h3>
+						<span class="hint">
+							{draft.anki_decks.length === 0
+								? 'Checking all decks'
+								: `Checking ${draft.anki_decks.length} selected ${draft.anki_decks.length === 1 ? 'deck' : 'decks'}`}
+						</span>
+						{#if draft.anki_decks.length > 0}
+							<button type="button" class="link" onclick={clearDecks}>All decks</button>
+						{/if}
+					</div>
+					<p class="hint">
+						Choose which decks count toward known words and duplicate checks. Leave all unchecked
+						to check every deck.
+					</p>
+					{#if allDecks.length > 0}
+						<div class="deck-list">
+							{#each allDecks as deck (deck)}
+								<label class="deck-option">
+									<input
+										type="checkbox"
+										checked={draft.anki_decks.includes(deck)}
+										onchange={() => toggleDeck(deck)}
+									/>
+									<span>{deck}</span>
+								</label>
+							{/each}
+						</div>
+					{:else if catalogPhase === 'loading'}
+						<p class="hint">Loading decks…</p>
+					{:else}
+						<p class="hint">Connect to Anki to list your decks.</p>
+					{/if}
 				</section>
 				<section aria-labelledby="anki-interval-heading">
 					<h3 id="anki-interval-heading">Comprehension estimate</h3>
@@ -1066,6 +1186,18 @@
 						Cards with review intervals of at least {Number.isInteger(draft.anki_interval)
 							? draft.anki_interval
 							: 'that many'} days count as fully known. Cards with shorter intervals count partially.
+					</p>
+				</section>
+				<section aria-labelledby="known-loanwords-heading">
+					<h3 id="known-loanwords-heading">Loanwords</h3>
+					<label class="deck-option">
+						<input type="checkbox" bind:checked={draft.mark_loanwords_known} />
+						<span>Mark loanwords (外来語 / <code>gai</code>) as already known</span>
+					</label>
+					<p class="hint">
+						Treats katakana loanwords and Yomitan dictionary entries carrying the <code>gai</code>
+						(common loanword / 外来語) tag as already known across the term table, comprehension score,
+						and duplicate checks.
 					</p>
 				</section>
 			{/if}
@@ -1417,6 +1549,44 @@
 	}
 	.mapping-actions {
 		margin-top: 0.4rem;
+	}
+	.deck-models-notice {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.75rem;
+		margin-top: 0.65rem;
+		padding: 0.5rem 0.75rem;
+		border: 1px solid var(--border);
+		border-radius: var(--radius-sm);
+		background: var(--bg-raised);
+	}
+	.deck-list {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+		gap: 0.4rem 0.75rem;
+		margin-top: 0.6rem;
+		max-height: 11rem;
+		overflow-y: auto;
+		padding: 0.55rem 0.75rem;
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+	}
+	.deck-option {
+		display: flex;
+		align-items: center;
+		gap: 0.45rem;
+		font-size: 0.85rem;
+		cursor: pointer;
+	}
+	.deck-option input {
+		width: auto;
+		flex-shrink: 0;
+	}
+	.deck-option span {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 	.save-error {
 		margin: 0.5rem 1rem;

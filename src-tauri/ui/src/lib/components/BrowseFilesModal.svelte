@@ -28,6 +28,7 @@
 	const filters: [Filter, string][] = [
 		['all', 'All'],
 		['local', 'Local'],
+		['audiobook', 'Audiobook'],
 		['asbplayer', 'asbplayer']
 	];
 	const counts = $derived(

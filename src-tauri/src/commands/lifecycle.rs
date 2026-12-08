@@ -67,11 +67,15 @@ pub async fn load_language_tools(
         return Ok(());
     }
 
-    // `known_interval` and `term_options` come from settings; set on the tools once built
+    // `known_interval`, `mark_loanwords_known` and `term_options` come from settings; set on the tools once built
     // (egui parity).
-    let (known_interval, term_options) = {
+    let (known_interval, mark_loanwords_known, term_options) = {
         let guard = state.lock().unwrap();
-        (guard.settings.anki_interval, guard.settings.term_options.clone())
+        (
+            guard.settings.anki_interval,
+            guard.settings.mark_loanwords_known,
+            guard.settings.term_options.clone(),
+        )
     };
 
     // The loaders block (dictionary download + parse), so run them off the async
@@ -104,6 +108,7 @@ pub async fn load_language_tools(
             ignore_list,
             jlpt,
             known_interval,
+            mark_loanwords_known,
             term_options,
         })
     })
@@ -280,15 +285,18 @@ pub fn save_settings(
     // Dictionary settings belong to the atomic batch command. A preference save
     // may have been started before that command returned its updated settings.
     settings.frequency_weights = guard.settings.frequency_weights.clone();
-    let summary_changed = guard.settings.anki_interval != settings.anki_interval;
-    let terms_changed = guard.settings.term_options != settings.term_options;
+    let summary_changed = guard.settings.anki_interval != settings.anki_interval
+        || guard.settings.mark_loanwords_known != settings.mark_loanwords_known;
+    let terms_changed = guard.settings.term_options != settings.term_options
+        || guard.settings.mark_loanwords_known != settings.mark_loanwords_known;
     let connection_changed = guard.settings.anki_connection != settings.anki_connection;
     if guard.settings.mining_mode != settings.mining_mode {
         player.set_mode(settings.mining_mode);
     }
     let matching_changed = summary_changed
         || connection_changed
-        || guard.settings.anki_model_mappings != settings.anki_model_mappings;
+        || guard.settings.anki_model_mappings != settings.anki_model_mappings
+        || guard.settings.anki_decks != settings.anki_decks;
     persistence::save_json(&settings, "settings.json").map_err(|e| e.to_string())?;
     if connection_changed {
         yomine::anki::configure(settings.anki_connection.clone());
@@ -296,6 +304,7 @@ pub fn save_settings(
     guard.settings = settings.clone();
     if let Some(tools) = guard.language_tools.as_mut() {
         tools.known_interval = settings.anki_interval;
+        tools.mark_loanwords_known = settings.mark_loanwords_known;
         tools.term_options = settings.term_options.clone();
     }
     if terms_changed {

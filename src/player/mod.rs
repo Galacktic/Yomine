@@ -34,7 +34,7 @@ impl PlayerManager {
                 eprintln!("[Player] Failed to start WebSocket server: {}", e);
             }
         }
-        if self.mode == MiningMode::Local {
+        if matches!(self.mode, MiningMode::Local | MiningMode::Audiobook) {
             self.mpv.update();
         }
     }
@@ -49,7 +49,7 @@ impl PlayerManager {
     }
 
     pub fn mpv_connected(&self) -> bool {
-        self.mode == MiningMode::Local && self.mpv.is_connected()
+        matches!(self.mode, MiningMode::Local | MiningMode::Audiobook) && self.mpv.is_connected()
     }
 
     pub fn seek_timestamp(

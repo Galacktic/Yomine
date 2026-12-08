@@ -125,7 +125,9 @@ export async function saveWebsocketPort(port: number): Promise<boolean> {
 
 export async function saveAnkiSettings(
 	mappings: Record<string, ipc.FieldMapping>,
+	decks: string[],
 	interval: number,
+	markLoanwordsKnown: boolean,
 	yomitanUrl: string,
 	connection: ipc.AnkiConnectionSettings
 ): Promise<void> {
@@ -133,7 +135,9 @@ export async function saveAnkiSettings(
 	if (!current) throw new Error('Settings are still loading');
 	const patch = {
 		anki_model_mappings: mappings,
+		anki_decks: [...decks],
 		anki_interval: interval,
+		mark_loanwords_known: markLoanwordsKnown,
 		yomitan_url: yomitanUrl,
 		anki_connection: { ...connection }
 	};
@@ -142,8 +146,11 @@ export async function saveAnkiSettings(
 	void refreshMinedState(true);
 }
 
-export const saveLocalMedia = (format: ipc.MediaFormat, ffmpegPath: string) =>
-	patchSettings({ media_format: { ...format }, ffmpeg_path: ffmpegPath });
+export const saveLocalMedia = (
+	format: ipc.MediaFormat,
+	ffmpegPath: string,
+	braveApiKey: string
+) => patchSettings({ media_format: { ...format }, ffmpeg_path: ffmpegPath, brave_api_key: braveApiKey });
 
 export const saveJlptFilters = (filters: Record<string, boolean>) =>
 	patchSettings({ jlpt_filters: { ...filters } });

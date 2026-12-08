@@ -255,9 +255,9 @@ export interface SampleNote {
 	fields_differ: boolean;
 }
 
-/** Where mined cards get their audio and screenshot: cut from the paired video, or
- * recorded by asbplayer. */
-export type MiningMode = 'local' | 'asbplayer';
+/** Where mined cards get their audio and screenshot: cut from the paired video, cut from a paired
+ * audiobook with Brave Search word images, or recorded by asbplayer. */
+export type MiningMode = 'local' | 'audiobook' | 'asbplayer';
 
 /** How local mining encodes media (`media::clip::MediaFormat`). */
 export interface MediaFormat {
@@ -304,8 +304,11 @@ export interface AutoMine {
 
 export interface SettingsData {
 	anki_model_mappings: Record<string, FieldMapping>;
+	anki_decks: string[];
 	anki_connection: AnkiConnectionSettings;
 	anki_interval: number;
+	/** Treat katakana loanwords (外来語 / Yomitan `gai` tag) as already known. */
+	mark_loanwords_known: boolean;
 	websocket_settings: { port: number };
 	frequency_weights: Record<string, FrequencyDictionarySetting>;
 	pos_filters: Record<string, boolean>;
@@ -354,6 +357,7 @@ export interface SettingsData {
 	media_format: MediaFormat;
 	/** Empty finds ffmpeg on PATH or uses the downloaded copy. */
 	ffmpeg_path: string;
+	brave_api_key: string;
 	tmdb_api_key: string;
 	/** Whether loaded files are matched by name on their own, which sends the names to TMDB. */
 	tmdb_matching: boolean;
@@ -942,6 +946,11 @@ export function getLineMedia(cue: TimeStampDto, kind: 'frame' | 'audio'): Promis
 	return invoke('get_line_media', { cue, kind });
 }
 
+/** Brave Search image preview as a `data:` URI in Audiobook mode; null when none found. */
+export function getTermImagePreview(word: string): Promise<string | null> {
+	return invoke('get_term_image_preview', { word });
+}
+
 export function setBatchRunning(running: boolean): Promise<void> {
 	return invoke('set_batch_running', { running });
 }
@@ -1235,6 +1244,20 @@ export function listAnkiModels(connection: AnkiConnectionSettings): Promise<Anki
 	return invoke('list_anki_models', { connection });
 }
 
+/** All deck names in the open Anki profile. */
+export function listAnkiDecks(connection: AnkiConnectionSettings): Promise<string[]> {
+	return invoke('list_anki_decks', { connection });
+}
+
+/** Note types present in `decks` that aren't mapped yet. */
+export function listDeckNoteTypes(
+	connection: AnkiConnectionSettings,
+	decks: string[],
+	mapped: string[]
+): Promise<string[]> {
+	return invoke('list_deck_note_types', { connection, decks, mapped });
+}
+
 export function getAnkiSampleNote(
 	modelName: string,
 	fields: string[],
@@ -1260,6 +1283,10 @@ export function installFfmpeg(onProgress: (msg: LoadingMessage) => void): Promis
 	const channel = new Channel<LoadingMessage>();
 	channel.onmessage = onProgress;
 	return invoke('install_ffmpeg', { progress: channel });
+}
+
+export function testBraveApiKey(apiKey: string): Promise<void> {
+	return invoke('test_brave_api_key', { apiKey });
 }
 
 /** One row of the frequency-dictionary list (`DictionaryStateDto`). */

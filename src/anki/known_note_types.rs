@@ -90,6 +90,17 @@ const KNOWN: &[KnownNoteType] = &[
         picture: "Picture",
         source: None,
     },
+    KnownNoteType {
+        name: "Core 2k/6k",
+        name_contains: "core 2k",
+        signature: &["Vocabulary-Kanji", "Vocabulary-Furigana", "Vocabulary-Kana"],
+        term: "Vocabulary-Kanji",
+        reading: "Vocabulary-Kana",
+        sentence: "Expression",
+        sentence_audio: "Sentence-Audio",
+        picture: "Sentence-Image",
+        source: None,
+    },
 ];
 
 /// By name, otherwise by fields for a copy the user renamed.

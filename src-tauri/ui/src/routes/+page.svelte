@@ -170,28 +170,37 @@
 									{/each}
 								</select>
 							{/if}
-							{#if $miningMode === 'local'}
+							{#if $miningMode === 'local' || $miningMode === 'audiobook'}
+								{@const mediaWord = $miningMode === 'audiobook' ? 'audio' : 'video'}
+								{@const mediaLabel = $miningMode === 'audiobook' ? 'Audio' : 'Video'}
 								{#if $localVideo && $fileResult.subtitle_tracks.length === 0}
 									<button
 										class="tab-chip ok"
-										title={`Audio and screenshots are cut from ${$localVideo}. Click to pair a different video.`}
-										onclick={() => pairVideo()}>● Video ⇄</button
+										title={$miningMode === 'audiobook'
+											? `Sentence audio is cut from ${$localVideo}. Click to pair a different audio file.`
+											: `Audio and screenshots are cut from ${$localVideo}. Click to pair a different video.`}
+										onclick={() => pairVideo()}>● {mediaLabel} ⇄</button
 									><button
 										class="tab-chip unpair"
-										title="Unpair the video"
-										aria-label="Unpair the video"
+										title={`Unpair the ${mediaWord}`}
+										aria-label={`Unpair the ${mediaWord}`}
 										onclick={() => pairVideo(true)}>×</button
 									>
 								{:else if !$localVideo && timed}
 									<button
 										class="tab-chip warn"
-										title="Pick the video these subtitles belong to, so mined cards get its audio and a screenshot"
-										onclick={() => pairVideo()}>● Pair video…</button
+										title={$miningMode === 'audiobook'
+											? 'Pick the audiobook file these subtitles belong to, so mined cards get its sentence audio'
+											: 'Pick the video these subtitles belong to, so mined cards get its audio and a screenshot'}
+										onclick={() => pairVideo()}>● Pair {mediaWord}…</button
 									>
 								{/if}
 								{#if timed}
 									{@const note = $ankiStatus.connected && $yomitanReachable}
-									<MineAbility {note} media={note && $localVideo !== null} />
+									<MineAbility
+										{note}
+										media={note && ($localVideo !== null || $miningMode === 'audiobook')}
+									/>
 								{/if}
 							{:else}
 								{#if followOn && $asbContext.has_active_tab && !$asbContext.active_has_subtitles}
@@ -319,7 +328,7 @@
 
 				{#if $recentFiles.length > 0}
 					<section class="recents">
-						{#if $miningMode === 'local'}<ContinueCard />{/if}
+						{#if $miningMode === 'local' || $miningMode === 'audiobook'}<ContinueCard />{/if}
 						<div class="recents-head">
 							<h2 class="recents-title">
 								Recent in {modeLabel($miningMode)}

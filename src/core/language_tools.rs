@@ -26,6 +26,7 @@ pub struct LanguageTools {
     pub ignore_list: Arc<Mutex<IgnoreList>>,
     pub jlpt: Arc<JlptDatabase>,
     pub known_interval: u32,
+    pub mark_loanwords_known: bool,
     pub term_options: TermOptions,
 }
 

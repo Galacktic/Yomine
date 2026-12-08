@@ -268,6 +268,29 @@ fn calculate_ranks(counts: &[u32]) -> Vec<u32> {
     ranks
 }
 
+fn sanitize_export_stem(name: &str, fallback: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || r#"\/:*?"<>|"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn escape_csv_cell(value: &str) -> String {
+    value.replace('"', "\"\"")
+}
+
 pub fn export_yomitan_zip(
     result: &FrequencyAnalysisResult,
     dict_name: &str,
@@ -279,7 +302,8 @@ pub fn export_yomitan_zip(
     exclude_hapax: bool,
     revision_prefix: Option<&str>,
 ) -> Result<(), YomineError> {
-    let zip_path = output_path.join(format!("{}.zip", dict_name));
+    let stem = sanitize_export_stem(dict_name, "frequency_dictionary");
+    let zip_path = output_path.join(format!("{}.zip", stem));
     let file = File::create(&zip_path)
         .map_err(|e| YomineError::Custom(format!("Failed to create ZIP file: {}", e)))?;
 
@@ -385,7 +409,8 @@ pub fn export_csv(
     csv_name: &str,
     exclude_hapax: bool,
 ) -> Result<(), YomineError> {
-    let csv_path = output_path.join(format!("{}.csv", csv_name));
+    let stem = sanitize_export_stem(csv_name, "frequency_export");
+    let csv_path = output_path.join(format!("{}.csv", stem));
 
     let mut entries: Vec<_> =
         result.frequencies.iter().filter(|(_, count)| !exclude_hapax || **count > 1).collect();
@@ -404,11 +429,30 @@ pub fn export_csv(
 
     for (((lemma_form, lemma_reading), count), rank_value) in entries.iter().zip(ranks.iter()) {
         let reading_str = lemma_reading.as_deref().unwrap_or("");
-        writeln!(writer, "{},\"{}\",\"{}\",{}", rank_value, lemma_form, reading_str, count)
-            .map_err(|e| YomineError::Custom(format!("Failed to write CSV row: {}", e)))?;
+        writeln!(
+            writer,
+            "{},\"{}\",\"{}\",{}",
+            rank_value,
+            escape_csv_cell(lemma_form),
+            escape_csv_cell(reading_str),
+            count
+        )
+        .map_err(|e| YomineError::Custom(format!("Failed to write CSV row: {}", e)))?;
     }
 
     writer.flush().map_err(|e| YomineError::Custom(format!("Failed to flush CSV file: {}", e)))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_sanitizes_stems_and_escapes_csv_quotes() {
+        assert_eq!(sanitize_export_stem("../../evil", "fallback"), "_.._evil");
+        assert_eq!(sanitize_export_stem("..", "fallback"), "fallback");
+        assert_eq!(escape_csv_cell("a\"b"), "a\"\"b");
+    }
 }

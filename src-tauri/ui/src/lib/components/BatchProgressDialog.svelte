@@ -76,10 +76,14 @@
 		<p class="muted explain">
 			{#if !creating && $miningMode === 'local'}
 				Cutting each line's audio and a screenshot from the video.
+			{:else if !creating && $miningMode === 'audiobook'}
+				Cutting audiobook audio and fetching word images via Brave Search.
 			{:else if !creating}
 				asbplayer plays each line in the video tab to record it. Keep that tab open.
 			{:else if progress.recordsNext && $miningMode === 'local'}
 				Adding each card to Anki with its audio and a screenshot from the video.
+			{:else if progress.recordsNext && $miningMode === 'audiobook'}
+				Adding each card to Anki with audiobook audio and Brave Search word images.
 			{:else if progress.recordsNext}
 				Adding the cards to Anki first. Audio and screenshots are recorded once every card exists.
 			{:else}
@@ -109,8 +113,8 @@
 			</span>
 		</div>
 
-		<!-- Local mode cuts clips while creating each card; asbplayer's arrive only while recording. -->
-		{#if latest && $miningMode !== 'local'}
+		<!-- Local/Audiobook cuts/fetches media while creating each card; asbplayer arrives only while recording. -->
+		{#if latest && $miningMode === 'asbplayer'}
 			<figure class="single">
 				<img src={latest.src} alt="Screenshot recorded for {latest.lemma}" />
 				<figcaption>

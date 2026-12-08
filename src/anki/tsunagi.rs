@@ -286,10 +286,12 @@ struct Note {
 
 impl From<Note> for NoteInfo {
     fn from(note: Note) -> Self {
+        let field_order = note.fields.iter().map(|f| f.name.clone()).collect();
         NoteInfo {
             id: note.id,
             note_type: note.note_type_name,
             fields: note.fields.into_iter().map(|f| (f.name, f.value)).collect(),
+            field_order,
             cards: note.cards,
         }
     }

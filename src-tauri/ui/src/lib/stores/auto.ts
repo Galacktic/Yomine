@@ -35,7 +35,9 @@ export const autoMode = writable<AutoMode>('off');
 export const autoAvailable = derived(
 	[yomitanReachable, ankiStatus, playerStatus, miningMode, localVideo],
 	([$yomitan, $anki, $player, $mode, $video]) =>
-		$yomitan && $anki.connected && ($mode === 'local' ? $video !== null : $player.ws_clients > 0)
+		$yomitan &&
+		$anki.connected &&
+		($mode === 'local' || $mode === 'audiobook' ? $video !== null : $player.ws_clients > 0)
 );
 
 export const autoCountdown = writable<number | null>(null);
@@ -151,7 +153,8 @@ export function onNewVideo(): void {
 
 /** In asbplayer mode, asbplayer's loads count as new videos instead. */
 export function onLocalVideo(): void {
-	if (get(miningMode) === 'local') onNewVideo();
+	const mode = get(miningMode);
+	if (mode === 'local' || mode === 'audiobook') onNewVideo();
 }
 
 /** Runs the video again although it was already processed ("Mine anyway"). */

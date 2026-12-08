@@ -57,6 +57,9 @@ pub async fn get_recommended_dictionaries(
                 .map_or_else(|| parse_manifest(BAKED_MANIFEST), Ok)?;
             for entry in &mut entries {
                 let Some(url) = &entry.index_url else { continue };
+                if !is_https_url(url) {
+                    continue;
+                }
                 // Unreachable index just leaves the manifest's static revision.
                 if let Some(rev) = http::fetch_text(url)
                     .ok()
@@ -120,6 +123,9 @@ pub async fn install_recommended_dictionary(
 
     let progress_dl = progress.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        if !is_https_url(&entry.download_url) {
+            return Err("Refusing recommended dictionary download from non-HTTPS URL".to_string());
+        }
         let dir = get_frequency_dict_dir();
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let stem = sanitize_stem(&entry.title);
@@ -215,7 +221,50 @@ fn remove_dictionary_files(title: &str) -> Result<bool, String> {
     Ok(removed)
 }
 
-/// Strip filesystem-hostile characters from a zip stem (unicode like ㋕ is fine).
+fn is_https_url(url: &str) -> bool {
+    url.trim_start().to_ascii_lowercase().starts_with("https://")
+}
+
+/// Strip filesystem-hostile characters from a zip stem (unicode like ㋕ is fine),
+/// preventing `.`, `..`, empty stems, or control characters from escaping `dir`.
 fn sanitize_stem(title: &str) -> String {
-    title.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect()
+    let cleaned: String = title
+        .chars()
+        .map(|c| {
+            if c.is_control() || r#"\/:*?"<>|"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "dictionary".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        is_https_url,
+        sanitize_stem,
+    };
+
+    #[test]
+    fn sanitize_stem_rejects_traversal_and_empty_names() {
+        assert_eq!(sanitize_stem(".."), "dictionary");
+        assert_eq!(sanitize_stem("."), "dictionary");
+        assert_eq!(sanitize_stem("../../evil"), "_.._evil");
+        assert_eq!(sanitize_stem("JPDB㋕"), "JPDB㋕");
+    }
+
+    #[test]
+    fn https_validation_blocks_plaintext_and_file_urls() {
+        assert!(is_https_url("https://example.com/dict.zip"));
+        assert!(!is_https_url("http://example.com/dict.zip"));
+        assert!(!is_https_url("file:///etc/passwd"));
+    }
 }

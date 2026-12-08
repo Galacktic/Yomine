@@ -22,6 +22,7 @@ use yomine::{
         mined,
         AnkiError,
         CreateOutcome,
+        DuplicateCheckNote,
         FieldMapping,
         NewNote,
     },
@@ -73,9 +74,9 @@ use crate::{
 /// Cloze refinement is optional; this caps how long it can delay a mine.
 const MATCH_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The mappings local mining checks before creating a note; `None` in asbplayer mode.
+/// The mappings local/audiobook mining checks before creating a note; `None` in asbplayer mode.
 fn local_mappings(state: &AppState) -> Option<HashMap<String, FieldMapping>> {
-    (state.settings.mining_mode == MiningMode::Local)
+    matches!(state.settings.mining_mode, MiningMode::Local | MiningMode::Audiobook)
         .then(|| state.settings.anki_model_mappings.clone())
 }
 
@@ -154,8 +155,9 @@ pub async fn mine_batch_item(
                     item_index,
                     Outcome::Created { note_id, media, error: None },
                 )?;
+                let word = item.scan_text.as_deref().unwrap_or(&item.lemma);
                 let attached = source
-                    .attach(&player, note_id, item.timestamp.as_ref(), media, &progress)
+                    .attach(&player, note_id, word, item.timestamp.as_ref(), media, &progress)
                     .await;
                 show(attached.preview);
                 let failure = attached.error.map(|e| e.failure());
@@ -258,6 +260,31 @@ pub async fn get_line_media(
 ) -> Result<Option<String>, String> {
     let Ok(source) = MediaSource::for_file(&state.lock().unwrap(), None) else { return Ok(None) };
     crate::media::line_media(&source, &cue, kind).await
+}
+
+/// Brave Search image preview as a `data:` URI for Audiobook mode (populated in
+/// `yomine::media::brave::CACHE` so subsequent mining reuses the same image).
+#[tauri::command]
+pub async fn get_term_image_preview(
+    state: State<'_, Mutex<AppState>>,
+    word: String,
+) -> Result<Option<String>, String> {
+    use base64::Engine;
+    let (mode, api_key) = {
+        let guard = state.lock().unwrap();
+        (guard.settings.mining_mode, guard.settings.brave_api_key.clone())
+    };
+    if mode != MiningMode::Audiobook || api_key.trim().is_empty() || word.trim().is_empty() {
+        return Ok(None);
+    }
+    match yomine::media::brave::search_image(&api_key, &word).await {
+        Ok(Some((bytes, ext))) => {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            Ok(Some(crate::media::data_uri(ext, &encoded)))
+        }
+        Ok(None) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// The entry mining picks when none was chosen, as an index into the scan of `scan_text`.
@@ -450,12 +477,17 @@ async fn mine(
         (true, false) => Media::both(Part::Skipped),
         (true, true) => Media::both(Part::Pending),
     };
-    let cut = match (source, &item.timestamp) {
-        (Some(source), Some(timestamp)) if wanted.audio == Part::Pending => {
-            if matches!(source, MediaSource::LocalFile { .. }) {
-                let _ = progress.send(LoadingMessage::new("Cutting audio & screenshot…"));
-            }
-            let cut = source.cut(&format.model, timestamp, wanted).await;
+    let cut = match source {
+        Some(source @ MediaSource::LocalFile { .. }) if item.timestamp.is_some() && wanted.audio == Part::Pending => {
+            let _ = progress.send(LoadingMessage::new("Cutting audio & screenshot…"));
+            let cut = source.cut(&format.model, &term, item.timestamp.as_ref(), wanted).await;
+            cut.unwrap_or_else(|error| Cut::failed(wanted, error))
+        }
+        Some(source @ MediaSource::Audiobook { .. })
+            if wanted.audio == Part::Pending || wanted.picture == Part::Pending =>
+        {
+            let _ = progress.send(LoadingMessage::new("Preparing audiobook audio & image…"));
+            let cut = source.cut(&format.model, &term, item.timestamp.as_ref(), wanted).await;
             cut.unwrap_or_else(|error| Cut::failed(wanted, error))
         }
         _ => Cut::nothing(wanted),
@@ -674,15 +706,50 @@ pub async fn render_definition(
     state: State<'_, Mutex<AppState>>,
     term: String,
 ) -> Result<Vec<DefinitionEntryDto>, String> {
-    let yomitan_url = { state.lock().unwrap().settings.yomitan_url.clone() };
-    let markers: Vec<String> = ["expression", "reading", "furigana", "frequencies", "glossary"]
+    let (yomitan_url, selected_decks, mark_loanwords_known) = {
+        let guard = state.lock().unwrap();
+        (
+            guard.settings.yomitan_url.clone(),
+            guard.settings.anki_decks.clone(),
+            guard.settings.mark_loanwords_known,
+        )
+    };
+    let mut markers: Vec<String> = ["expression", "reading", "furigana", "frequencies", "glossary"]
         .iter()
         .map(|s| s.to_string())
         .collect();
+
+    let card_formats: Vec<yomitan::CardFormat> = yomitan::get_term_card_formats(&yomitan_url)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| !f.model.is_empty() && !f.fields.is_empty())
+        .collect();
+    for format in &card_formats {
+        for marker in yomitan::collect_markers(format) {
+            if !markers.contains(&marker)
+                && !matches!(marker.as_str(), "audio" | "clipboard-image" | "screenshot")
+            {
+                markers.push(marker);
+            }
+        }
+    }
+
     let rendered =
         yomitan::render_fields(&yomitan_url, &term, &markers, DEFINITION_MAX_ENTRIES, false)
             .await
             .map_err(|e| e.to_string())?;
+
+    let (live_dupes, loanword_flags) = tokio::join!(
+        check_yomitan_duplicates(&rendered.fields, &card_formats, &selected_decks),
+        async {
+            if mark_loanwords_known {
+                yomitan::loanword_entry_flags(&yomitan_url, &term).await
+            } else {
+                Vec::new()
+            }
+        }
+    );
 
     let mut guard = state.lock().unwrap();
     let known = &*guard.known_entry_keys.get_or_insert_with(mined::known_entry_keys);
@@ -699,9 +766,14 @@ pub async fn render_definition(
             let expression = entry.remove("expression").unwrap_or_default();
             let reading = entry.remove("reading").unwrap_or_default();
             let key = mined::entry_key(&expression, &reading);
+            let live_dupe = live_dupes.get(index).copied().unwrap_or(false);
+            let loanword_known =
+                mark_loanwords_known && loanword_flags.get(index).copied().unwrap_or(false);
             Some(DefinitionEntryDto {
                 index,
-                known: known.contains(&key),
+                known: live_dupe
+                    || loanword_known
+                    || mined::is_known_entry(known, &expression, &reading),
                 key,
                 expression,
                 reading,
@@ -711,6 +783,69 @@ pub async fn render_definition(
             })
         })
         .collect())
+}
+
+/// Checks each rendered Yomitan entry directly against AnkiConnect (`canAddNotesWithErrorDetail`)
+/// using the active Yomitan card formats and selected decks (or collection scope when empty).
+async fn check_yomitan_duplicates(
+    entries: &[HashMap<String, String>],
+    formats: &[yomitan::CardFormat],
+    selected_decks: &[String],
+) -> Vec<bool> {
+    if entries.is_empty() || formats.is_empty() {
+        return vec![false; entries.len()];
+    }
+    let anki = anki::current();
+    let decks: Vec<String> = selected_decks
+        .iter()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .collect();
+
+    let mut checks = Vec::new();
+    let mut entry_indices = Vec::new();
+    for (idx, rendered) in entries.iter().enumerate() {
+        for format in formats {
+            let fields = yomitan::assemble_fields(format, rendered, None);
+            if fields.is_empty() {
+                continue;
+            }
+            if decks.is_empty() {
+                if !format.deck.is_empty() {
+                    checks.push(DuplicateCheckNote {
+                        deck: format.deck.clone(),
+                        model: format.model.clone(),
+                        fields,
+                        scope: "collection",
+                    });
+                    entry_indices.push(idx);
+                }
+            } else {
+                for deck in &decks {
+                    checks.push(DuplicateCheckNote {
+                        deck: deck.clone(),
+                        model: format.model.clone(),
+                        fields: fields.clone(),
+                        scope: "deck",
+                    });
+                    entry_indices.push(idx);
+                }
+            }
+        }
+    }
+    if checks.is_empty() {
+        return vec![false; entries.len()];
+    }
+
+    let mut dupes = vec![false; entries.len()];
+    if let Ok(results) = anki.duplicate_checks(&checks).await {
+        for (entry_idx, is_dupe) in entry_indices.into_iter().zip(results) {
+            if is_dupe {
+                dupes[entry_idx] = true;
+            }
+        }
+    }
+    dupes
 }
 
 /// Reachability probe; `url` lets the modal test a staged (unsaved) value.

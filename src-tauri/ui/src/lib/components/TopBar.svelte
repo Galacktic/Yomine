@@ -229,7 +229,11 @@
 				? $localVideo
 					? 'Local: audio and screenshots are cut from the paired video'
 					: 'Local: pair a video with the loaded file to add audio and screenshots'
-				: 'asbplayer: audio and screenshots are recorded in the browser'
+				: $miningMode === 'audiobook'
+					? $localVideo
+						? 'Audiobook: sentence audio is cut from the paired audio file and word images come from Brave Search'
+						: 'Audiobook: word images come from Brave Search; pair an audio file for sentence audio'
+					: 'asbplayer: audio and screenshots are recorded in the browser'
 	);
 
 	const ankiTip = $derived(
@@ -451,7 +455,7 @@
 
 	<div class="status">
 		<div class="mode" role="radiogroup" aria-label="Card media from" title={modeTip}>
-			{#each [['local', 'Local'], ['asbplayer', 'asbplayer']] as const as [mode, label]}
+			{#each [['local', 'Local'], ['audiobook', 'Audiobook'], ['asbplayer', 'asbplayer']] as const as [mode, label]}
 				<button
 					role="radio"
 					aria-checked={$miningMode === mode}

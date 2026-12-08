@@ -6,7 +6,8 @@ import type { MiningMode, RecentFileEntry } from './ipc';
 export const recentKey = (entry: RecentFileEntry): string =>
 	`${entry.mode ?? 'book'}:${entry.file_path}`;
 
-export const modeLabel = (mode: MiningMode): string => (mode === 'local' ? 'Local' : 'asbplayer');
+export const modeLabel = (mode: MiningMode): string =>
+	mode === 'local' ? 'Local' : mode === 'audiobook' ? 'Audiobook' : 'asbplayer';
 
 /** Books have no mode and are listed in both. */
 export const inMode = (entry: RecentFileEntry, mode: MiningMode): boolean =>
@@ -29,6 +30,16 @@ export function fileIcon(path: string): string {
 		case 'm4v':
 		case 'ts':
 			return '🎬';
+		case 'mp3':
+		case 'm4b':
+		case 'm4a':
+		case 'ogg':
+		case 'opus':
+		case 'flac':
+		case 'wav':
+		case 'aac':
+		case 'wma':
+			return '🎧';
 		default:
 			return '📄';
 	}
@@ -68,5 +79,7 @@ export function openHint(entry: RecentFileEntry, current: MiningMode): string | 
 	if (!entry.mode || entry.mode === current) return null;
 	return entry.mode === 'asbplayer'
 		? 'Switches to asbplayer and opens these subtitles.'
-		: 'Switches to Local and opens this file.';
+		: entry.mode === 'audiobook'
+			? 'Switches to Audiobook and opens this file.'
+			: 'Switches to Local and opens this file.';
 }

@@ -217,8 +217,10 @@ function clearUnchangedSelection(item: ipc.BatchItem): void {
 }
 
 function toBatchItems(items: QueueItem[]): ipc.BatchItem[] {
+	const mode = get(miningMode);
 	const recording =
-		get(miningMode) === 'local' ||
+		mode === 'local' ||
+		mode === 'audiobook' ||
 		((get(playerStatus).mode === 'asbplayer' || get(asbContext).loaded_from_asbplayer) &&
 			!get(backgroundTab));
 	const adhoc = new Set(get(adhocQueue).map((a) => a.key));
@@ -235,7 +237,7 @@ function toBatchItems(items: QueueItem[]): ipc.BatchItem[] {
 			format_name: i.formatName ?? null,
 			scan_text: i.scanText ?? null,
 			adhoc: adhoc.has(i.key),
-			mine_media: i.timestamp !== null && recording,
+			mine_media: recording && (i.timestamp !== null || mode === 'audiobook'),
 			outcome: { status: 'unattempted' }
 		}));
 }
@@ -268,7 +270,8 @@ async function run(
 	const options: ipc.MineOptions = { record: true, require_dictionary_media: true };
 	let target: string | null = null;
 	let finished: ipc.BatchRecord | null = null;
-	const local = get(miningMode) === 'local';
+	const mode = get(miningMode);
+	const direct = mode === 'local' || mode === 'audiobook';
 
 	const plan: BatchPlan = {
 		create: { indices: [], done: 0, samples: [] },
@@ -282,7 +285,7 @@ async function run(
 			position: plan[phase].done + 1,
 			count: plan[phase].indices.length,
 			recordsNext: phase === 'create' && plan.record.indices.length > 0,
-			...estimateProgress(batch, plan, local),
+			...estimateProgress(batch, plan, direct),
 			estimatedAt: Date.now(),
 			current: item.lemma,
 			sentence: item.sentence,
@@ -317,7 +320,7 @@ async function run(
 				}
 				if (!step.failure) {
 					plan[phase].samples.push(
-						phase === 'record' && !local ? Math.max(0, secs - cueSecs(current)) : secs
+						phase === 'record' && !direct ? Math.max(0, secs - cueSecs(current)) : secs
 					);
 				}
 				clearUnchangedSelection(current);
@@ -349,13 +352,13 @@ async function run(
 		const snapshot = items ? toBatchItems(items) : previous!.items;
 		const selected = retry?.indices ?? snapshot.map((_, i) => i);
 		const records = selected.some((i) => snapshot[i].mine_media);
-		if (records && !local && !get(asbContext).loaded_from_asbplayer) {
+		if (records && !direct && !get(asbContext).loaded_from_asbplayer) {
 			const answer = await chooseTarget(mediaRun);
 			if (!answer || cancelled) return null;
 			target = answer.target;
 			options.record = answer.record;
 		}
-		if (local && get(localVideo) === null && !mediaRun) {
+		if (mode === 'local' && get(localVideo) === null && !mediaRun) {
 			options.record = false;
 			if (items && records)
 				showNotice(
@@ -377,7 +380,8 @@ async function run(
 			if (options.record) plan.record.indices = selected.filter((i) => snapshot[i].mine_media);
 		}
 		const cues = plan.record.indices.flatMap((i) => batch!.items[i].timestamp ?? []);
-		if (local && cues.length > 0) void ipc.prepareMedia(cues).catch(() => {});
+		if (direct && get(localVideo) !== null && cues.length > 0)
+			void ipc.prepareMedia(cues).catch(() => {});
 		if (!mediaRun) {
 			await runPhase('create');
 			const created = batch.items;

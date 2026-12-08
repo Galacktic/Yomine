@@ -235,6 +235,9 @@
 						{:else if canMine && onqueue && canQueue?.(entry)}
 							{@const dupe = isDuplicate?.(entry) ?? false}
 							<span class="actions">
+								{#if dupe}
+									<span class="dupe-badge" title="Already in Anki">In Anki</span>
+								{/if}
 								<button
 									class="mine-btn"
 									class:primary={!dupe}
@@ -247,6 +250,10 @@
 										onclose();
 									}}>Queue</button
 								>
+							</span>
+						{:else if isDuplicate?.(entry)}
+							<span class="actions">
+								<span class="dupe-badge" title="Already in Anki">In Anki</span>
 							</span>
 						{/if}
 					</div>
@@ -387,9 +394,20 @@
 	.actions {
 		display: inline-flex;
 		flex-wrap: wrap;
+		align-items: center;
 		justify-content: flex-end;
 		gap: 0.3rem;
 		margin-left: auto;
+	}
+	.dupe-badge {
+		padding: 0.1rem 0.4rem;
+		font-size: 0.7rem;
+		font-weight: 600;
+		border-radius: var(--radius);
+		color: var(--text-muted);
+		border: 1px solid var(--border);
+		background: var(--bg-raised);
+		white-space: nowrap;
 	}
 	.mine-btn {
 		padding: 0.1rem 0.45rem;

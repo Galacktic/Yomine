@@ -360,13 +360,23 @@
 			: $playerBusy
 				? $miningMode === 'local'
 					? 'Adding audio and a screenshot to the mined card…'
-					: 'Waiting for asbplayer to finish recording the mined line…'
+					: $miningMode === 'audiobook'
+						? 'Adding audiobook audio and Brave Search image to the mined card…'
+						: 'Waiting for asbplayer to finish recording the mined line…'
 				: null
 	);
-	// asbplayer records from its ACTIVE tab; local mining cuts from the paired video.
+	// asbplayer records from its ACTIVE tab; local mining cuts from the paired video;
+	// audiobook cuts audio from the paired file (if any) and searches Brave Images.
 	const mediaNote = $derived.by(() => {
 		if ($miningMode === 'local')
 			return $localVideo === null ? ' — pair a video to add audio and a screenshot' : '';
+		if ($miningMode === 'audiobook') {
+			if (!$settings?.brave_api_key?.trim())
+				return $localVideo === null
+					? ' — add a Brave Search key in Local Media for word images'
+					: ' — add a Brave Search key in Local Media for word images';
+			return '';
+		}
 		if ($playerStatus.ws_clients === 0) return ' — no audio/screenshot without asbplayer';
 		if ($asbContext.loaded_from_asbplayer && !$asbContext.loaded_has_subtitles)
 			return ' — the loaded video has no subtitles in asbplayer; cards will get no audio/screenshot';

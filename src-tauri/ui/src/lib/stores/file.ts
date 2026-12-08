@@ -47,6 +47,15 @@ async function useLocalMode(): Promise<boolean> {
 	return true;
 }
 
+/** An audiobook/audio file is about to be opened for Audiobook mining. */
+async function useAudioMode(): Promise<boolean> {
+	const { miningMode } = await import('./settings');
+	if (get(miningMode) === 'audiobook') return true;
+	if (!(await switchMode('audiobook', false))) return false;
+	showNotice('Switched to Audiobook: audio comes from the file and images from Brave Search');
+	return true;
+}
+
 /** Reloads the loaded video with another of its subtitle tracks. */
 export async function switchSubtitleTrack(track: string): Promise<void> {
 	const video = get(fileResult)?.local_video;
@@ -74,13 +83,16 @@ export async function pairVideo(unpair = false): Promise<void> {
 	}
 }
 
-/** Mirror the engine's `SourceFileType::supported_extensions` and `VIDEO_EXTENSIONS`. */
+/** Mirror the engine's `SourceFileType::supported_extensions`, `VIDEO_EXTENSIONS`, and `AUDIO_EXTENSIONS`. */
 const SUPPORTED_EXTENSIONS = ['srt', 'ass', 'ssa', 'txt', 'epub'];
 const VIDEO_EXTENSIONS = ['mkv', 'mp4', 'avi', 'webm', 'mov', 'm4v', 'ts'];
+const AUDIO_EXTENSIONS = ['mp3', 'm4b', 'm4a', 'ogg', 'opus', 'flac', 'wav', 'aac', 'wma'];
 const extensionOf = (path: string) => path.split('.').pop()?.toLowerCase() ?? '';
 export const isVideoPath = (path: string): boolean => VIDEO_EXTENSIONS.includes(extensionOf(path));
+export const isAudioPath = (path: string): boolean => AUDIO_EXTENSIONS.includes(extensionOf(path));
+export const isMediaPath = (path: string): boolean => isVideoPath(path) || isAudioPath(path);
 export const isSupportedPath = (path: string): boolean =>
-	SUPPORTED_EXTENSIONS.includes(extensionOf(path)) || isVideoPath(path);
+	SUPPORTED_EXTENSIONS.includes(extensionOf(path)) || isMediaPath(path);
 
 /** The book behind the open chapter-picker modal, or `null`. */
 export const epubPicker = writable<{ path: string; book: ipc.EpubBook } | null>(null);
@@ -193,9 +205,10 @@ async function load(
 		return false;
 	}
 	if (isVideoPath(path) && !(await useLocalMode())) return false;
+	if (isAudioPath(path) && !(await useAudioMode())) return false;
 	try {
 		overlay.set('Processing file…');
-		const result = isVideoPath(path)
+		const result = isMediaPath(path)
 			? await ipc.openVideo(path, null, (msg) => overlay.set(msg.message))
 			: await ipc.processFile(path, (msg) => overlay.set(msg.message), epubChapters, epubLabel);
 		fileResult.set(result);
@@ -241,7 +254,7 @@ export async function openFolder(): Promise<void> {
 /** In the mode it was loaded in; a book in the current one. A local video opens as its
  * folder's queue. */
 export async function openRecentFile(entry: ipc.RecentFileEntry): Promise<void> {
-	if (isVideoPath(entry.file_path)) return openFound(entry.file_path);
+	if (isMediaPath(entry.file_path)) return openFound(entry.file_path);
 	if (entry.mode) {
 		const { miningMode } = await import('./settings');
 		if (get(miningMode) !== entry.mode && !(await switchMode(entry.mode, false))) return;
@@ -249,11 +262,12 @@ export async function openRecentFile(entry: ipc.RecentFileEntry): Promise<void> 
 	return loadAndStore(entry.file_path);
 }
 
-/** Opens a file in Local mode: a video as its folder's queue, at that video. */
+/** Opens a file in Local/Audiobook mode: a video or audio file as its folder's queue. */
 export async function openFound(path: string): Promise<void> {
 	const { miningMode } = await import('./settings');
-	if (get(miningMode) !== 'local' && !(await switchMode('local', false))) return;
-	if (!isVideoPath(path)) return loadAndStore(path);
+	const targetMode = isAudioPath(path) ? 'audiobook' : 'local';
+	if (get(miningMode) !== targetMode && !(await switchMode(targetMode, false))) return;
+	if (!isMediaPath(path)) return loadAndStore(path);
 	const folder = path.slice(0, Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')));
 	let videos: ipc.QueuedVideo[];
 	try {

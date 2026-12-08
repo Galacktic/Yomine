@@ -45,7 +45,7 @@ pub async fn get_setup_status(
     let yomitan_connected = yomine::yomitan::get_version(&yomitan_url).await.is_ok();
     let media_ready = match mode {
         MiningMode::Asbplayer => player.status().await?.ws_clients > 0,
-        MiningMode::Local => tauri::async_runtime::spawn_blocking(move || {
+        MiningMode::Local | MiningMode::Audiobook => tauri::async_runtime::spawn_blocking(move || {
             let configured = Some(ffmpeg_path.trim()).filter(|p| !p.is_empty());
             ffmpeg::find(configured.map(std::path::Path::new)).is_some()
         })

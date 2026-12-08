@@ -227,10 +227,16 @@ pub struct TextFilterSetting {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SettingsData {
     pub anki_model_mappings: HashMap<String, FieldMapping>,
+    /// Decks to check for known words / duplicates; empty checks all decks.
+    #[serde(default)]
+    pub anki_decks: Vec<String>,
     #[serde(default)]
     pub anki_connection: AnkiConnectionSettings,
     #[serde(default = "default_interval")]
     pub anki_interval: u32,
+    /// Treat katakana loanwords (外来語 / Yomitan `gai` tag) as already known.
+    #[serde(default)]
+    pub mark_loanwords_known: bool,
     #[serde(default)]
     pub websocket_settings: WebSocketSettings,
     #[serde(default)]
@@ -309,6 +315,9 @@ pub struct SettingsData {
     /// Empty finds ffmpeg on PATH or uses the downloaded copy.
     #[serde(default)]
     pub ffmpeg_path: String,
+    /// Brave Search API key for fetching word images in Audiobook mode.
+    #[serde(default)]
+    pub brave_api_key: String,
     /// Empty uses the key Yomine's builds embed.
     #[serde(default)]
     pub tmdb_api_key: String,
@@ -395,6 +404,7 @@ impl Default for SettingsData {
     fn default() -> Self {
         Self {
             anki_model_mappings: HashMap::new(),
+            anki_decks: Vec::new(),
             anki_connection: AnkiConnectionSettings::default(),
             anki_interval: default_interval(),
             websocket_settings: WebSocketSettings::default(),
@@ -427,9 +437,11 @@ impl Default for SettingsData {
             mining_mode: MiningMode::default(),
             media_format: MediaFormat::default(),
             ffmpeg_path: String::new(),
+            brave_api_key: String::new(),
             tmdb_api_key: String::new(),
             tmdb_matching: true,
             term_options: TermOptions::default(),
+            mark_loanwords_known: false,
         }
     }
 }
@@ -440,6 +452,8 @@ impl Default for SettingsData {
 pub enum MiningMode {
     /// Cut from the paired video file with ffmpeg.
     Local,
+    /// Cut sentence audio from the paired audiobook (when timestamped) and fetch word images via Brave Search.
+    Audiobook,
     /// Recorded by asbplayer in the browser.
     #[default]
     Asbplayer,

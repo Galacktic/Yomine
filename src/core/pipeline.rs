@@ -141,6 +141,24 @@ fn apply_ignore_filter(
     Ok((remaining, ignored))
 }
 
+fn partition_loanwords(terms: Vec<Term>, mark_loanwords_known: bool) -> (Vec<Term>, Vec<Term>) {
+    if !mark_loanwords_known {
+        return (terms, Vec::new());
+    }
+    let mut remaining = Vec::new();
+    let mut known_loanwords = Vec::new();
+    for mut term in terms {
+        if term.is_loanword() {
+            term.possible_known_match = None;
+            term.comprehension = 1.0;
+            known_loanwords.push(term);
+        } else {
+            remaining.push(term);
+        }
+    }
+    (remaining, known_loanwords)
+}
+
 pub async fn apply_filters(
     base_terms: Vec<Term>,
     language_tools: &LanguageTools,
@@ -153,14 +171,17 @@ pub async fn apply_filters(
         term.comprehension = 1.0;
     }
 
+    let (candidates, mut loanword_known) =
+        partition_loanwords(not_ignored, language_tools.mark_loanwords_known);
+
     // Apply Anki filtering
-    let (unknown_terms, anki_filtered): (Vec<Term>, Vec<Term>) = match anki_filter {
-        AnkiFilter::KnownLemmas(known) => not_ignored
+    let (unknown_terms, mut anki_filtered): (Vec<Term>, Vec<Term>) = match anki_filter {
+        AnkiFilter::KnownLemmas(known) => candidates
             .into_iter()
             .partition(|t| t.possible_known_match.is_some() || !known.contains(&t.lemma_form)),
-        AnkiFilter::Snapshot(Some(state)) => state.filter_existing_terms(not_ignored),
+        AnkiFilter::Snapshot(Some(state)) => state.filter_existing_terms(candidates),
         AnkiFilter::Snapshot(None) => (
-            not_ignored
+            candidates
                 .into_iter()
                 .map(|mut term| {
                     term.possible_known_match = None;
@@ -171,6 +192,7 @@ pub async fn apply_filters(
             Vec::new(),
         ),
     };
+    anki_filtered.append(&mut loanword_known);
 
     Ok(FilterResult { terms: unknown_terms, anki_filtered, ignore_filtered })
 }
@@ -184,6 +206,7 @@ pub fn refilter_known(
     known_lemmas: &HashSet<String>,
     keep: impl Fn(&Term) -> bool,
     state: &AnkiState,
+    mark_loanwords_known: bool,
 ) -> FilterResult {
     let key = |t: &Term| (t.lemma_form.clone(), t.lemma_reading.clone());
     let shown: HashSet<_> = shown.iter().map(key).collect();
@@ -203,8 +226,45 @@ pub fn refilter_known(
             ignore_filtered.push(term);
         }
     }
-    let (unknown, anki_filtered) = state.filter_existing_terms(candidates);
+    let (candidates, mut loanword_known) = partition_loanwords(candidates, mark_loanwords_known);
+    let (unknown, mut anki_filtered) = state.filter_existing_terms(candidates);
+    anki_filtered.append(&mut loanword_known);
     terms.extend(unknown);
     terms.sort_by_key(|t| order.get(&key(t)).copied());
     FilterResult { terms, anki_filtered, ignore_filtered }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::models::{
+        LoanSource,
+        Term,
+    };
+
+    fn dummy_term(lemma: &str, loanword: bool) -> Term {
+        let mut t = Term::from_slice(&[]);
+        t.lemma_form = lemma.into();
+        t.lemma_reading = lemma.into();
+        if loanword {
+            t.auto_skip.set_loan_source(LoanSource::English);
+        }
+        t
+    }
+
+    #[test]
+    fn partition_loanwords_marks_foreign_terms_known_only_when_enabled() {
+        let (rem_off, known_off) =
+            partition_loanwords(vec![dummy_term("ゲーム", true), dummy_term("猫", false)], false);
+        assert_eq!(rem_off.len(), 2);
+        assert!(known_off.is_empty());
+
+        let (rem_on, known_on) =
+            partition_loanwords(vec![dummy_term("ゲーム", true), dummy_term("猫", false)], true);
+        assert_eq!(rem_on.len(), 1);
+        assert_eq!(rem_on[0].lemma_form, "猫");
+        assert_eq!(known_on.len(), 1);
+        assert_eq!(known_on[0].lemma_form, "ゲーム");
+        assert_eq!(known_on[0].comprehension, 1.0);
+    }
 }
