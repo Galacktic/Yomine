@@ -1285,7 +1285,23 @@ export function installFfmpeg(onProgress: (msg: LoadingMessage) => void): Promis
 	return invoke('install_ffmpeg', { progress: channel });
 }
 
-export function testBraveApiKey(apiKey: string): Promise<void> {
+export interface BraveRateWindow {
+	window_secs: number;
+	limit: number;
+	remaining: number;
+	reset_secs: number;
+}
+
+export interface BraveUsage {
+	windows: BraveRateWindow[];
+	updated_at_ms: number;
+}
+
+export function getBraveUsage(): Promise<BraveUsage | null> {
+	return invoke('get_brave_usage');
+}
+
+export function testBraveApiKey(apiKey: string): Promise<BraveUsage | null> {
 	return invoke('test_brave_api_key', { apiKey });
 }
 
@@ -1474,6 +1490,7 @@ export interface AsbplayerContext {
 }
 export const onAsbplayerContext = (cb: (c: AsbplayerContext) => void) =>
 	listenTo('asbplayer-context', cb);
+export const onBraveUsage = (cb: (u: BraveUsage) => void) => listenTo('brave-usage', cb);
 export const onError = (cb: (e: ErrorPayload) => void) => listenTo('error', cb);
 
 // The analyzer commands already resolve with their result; the modal must NOT

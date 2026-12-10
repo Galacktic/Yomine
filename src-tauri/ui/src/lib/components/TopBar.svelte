@@ -43,6 +43,7 @@
 		locateMpvAndRetry,
 		mpvLocatePrompt,
 		yomitanReachable,
+		braveUsage,
 		miningMode,
 		switchMode,
 		playerBusy,
@@ -50,6 +51,7 @@
 		currentQueue
 	} from '$lib/stores';
 	import { listProfiles, switchProfile, type Profile } from '$lib/ipc';
+	import { braveToolbarSummary } from '$lib/brave';
 	import { filename, modeLabel, recentKey } from '$lib/recents';
 	import { mediaTitle } from '$lib/media';
 
@@ -243,6 +245,8 @@
 				? 'Connected to Anki'
 				: 'Not Connected to Anki'
 	);
+
+	const braveSummary = $derived(braveToolbarSummary($braveUsage));
 </script>
 
 <!-- Any click outside an open menu closes it; Esc too. -->
@@ -589,6 +593,16 @@
 			<small>Yomitan</small>
 			{@render dot($yomitanReachable ? 'ok' : 'off')}
 		</span>
+		{#if $miningMode === 'audiobook' && $settings?.brave_api_key?.trim()}
+			<button
+				class="indicator status-trigger"
+				title={braveSummary.tooltip}
+				onclick={() => void openSettings('local-media')}
+			>
+				<small>Brave{braveSummary.badge ? ` ${braveSummary.badge}` : ''}</small>
+				{@render dot(braveSummary.low ? 'error' : $braveUsage ? 'ok' : 'off')}
+			</button>
+		{/if}
 	</div>
 </header>
 

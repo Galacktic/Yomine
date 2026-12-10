@@ -5,7 +5,8 @@
 	import Modal from './Modal.svelte';
 	import SettingsFooter from './SettingsFooter.svelte';
 	import * as ipc from '$lib/ipc';
-	import { defaultSettings, localMediaModalOpen, saveLocalMedia, settings } from '$lib/stores';
+	import { formatResetDuration, formatWindowLabel, formatWindowQuota } from '$lib/brave';
+	import { braveUsage, defaultSettings, localMediaModalOpen, saveLocalMedia, settings } from '$lib/stores';
 
 	type Draft = Pick<ipc.SettingsData, 'media_format' | 'ffmpeg_path' | 'brave_api_key'>;
 	const fields = (s: ipc.SettingsData): Draft => ({
@@ -133,7 +134,8 @@
 	async function testBrave() {
 		braveStatus = { kind: 'testing', message: 'Testing…' };
 		try {
-			await ipc.testBraveApiKey(draft.brave_api_key.trim());
+			const usage = await ipc.testBraveApiKey(draft.brave_api_key.trim());
+			if (usage) braveUsage.set(usage);
 			braveStatus = { kind: 'ok', message: '✓ Brave Search API key works' };
 		} catch (error) {
 			braveStatus = { kind: 'error', message: String(error) };
@@ -336,6 +338,30 @@
 					{braveStatus.message}
 				</p>
 			{/if}
+			{#if $braveUsage && $braveUsage.windows.length > 0}
+				<div class="usage-card" aria-label="Brave Search API usage limits">
+					<div class="usage-header">
+						<strong>API Usage Limits</strong>
+						<span class="hint">Updated {new Date($braveUsage.updated_at_ms).toLocaleTimeString()}</span>
+					</div>
+					<div class="usage-rows">
+						{#each $braveUsage.windows as w (w.window_secs)}
+							<div class="usage-row">
+								<span class="usage-label">{formatWindowLabel(w.window_secs)}</span>
+								<span class="usage-val" class:warning={w.limit > 0 && w.remaining === 0}>
+									{formatWindowQuota(w)}
+								</span>
+								<span class="hint usage-reset">resets in {formatResetDuration(w.reset_secs)}</span>
+							</div>
+						{/each}
+					</div>
+				</div>
+			{:else if draft.brave_api_key.trim()}
+				<p class="hint">
+					Click <strong>Test</strong> to check your current Brave API limits, or they will update
+					automatically when audiobook images are fetched.
+				</p>
+			{/if}
 			<p class="hint">
 				Used in Audiobook mode (mp3, m4b, etc.) to add word images. If no image is found for a
 				word, the card is created without one.
@@ -511,5 +537,39 @@
 		color: var(--danger);
 		font-size: 0.85rem;
 		overflow-wrap: anywhere;
+	}
+	.usage-card {
+		padding: 0.6rem 0.75rem;
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		background: var(--bg-raised);
+		display: grid;
+		gap: 0.45rem;
+	}
+	.usage-header {
+		display: flex;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 0.75rem;
+	}
+	.usage-rows {
+		display: grid;
+		gap: 0.25rem;
+	}
+	.usage-row {
+		display: grid;
+		grid-template-columns: 5.5rem minmax(0, 1fr) auto;
+		align-items: baseline;
+		gap: 0.5rem;
+		font-size: 0.82rem;
+	}
+	.usage-label {
+		color: var(--text-muted);
+	}
+	.usage-val {
+		font-variant-numeric: tabular-nums;
+	}
+	.usage-reset {
+		font-variant-numeric: tabular-nums;
 	}
 </style>

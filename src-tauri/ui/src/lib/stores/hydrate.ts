@@ -2,7 +2,7 @@ import { get } from 'svelte/store';
 import * as ipc from '$lib/ipc';
 import { termKey } from '$lib/table';
 import { dragHovering, initProgress, lastError, showNotice } from './ui';
-import { ankiStatus, knowledge, languageToolsStatus } from './status';
+import { ankiStatus, braveUsage, knowledge, languageToolsStatus } from './status';
 import { checkForUpdate } from './update';
 import { asbContext, playerStatus } from './player';
 import { fileResult, matchProblem, mediaMatch, openPaths, recentFiles } from './file';
@@ -59,6 +59,7 @@ export async function hydrate(): Promise<void> {
 		fileResult.set(r);
 	});
 	ipc.onError((e) => lastError.set(e));
+	ipc.onBraveUsage((u) => braveUsage.set(u));
 	ipc.onAsbplayerMediaLoaded((r) => {
 		fileEventSeen = true;
 		fileResult.set(r);
@@ -170,4 +171,7 @@ export async function hydrate(): Promise<void> {
 
 	// Best-effort update check; a failure just means no notice.
 	void checkForUpdate();
+	void ipc.getBraveUsage().then((u) => {
+		if (u) braveUsage.set(u);
+	});
 }

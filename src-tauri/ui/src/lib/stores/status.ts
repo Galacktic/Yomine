@@ -43,3 +43,5 @@ export async function ensureToolsReady(): Promise<boolean> {
 export const ankiStatus = writable<ipc.AnkiStatus>({ connected: false, fetching: false });
 
 export const knowledge = writable<ipc.KnowledgeSummary | null>(null);
+
+export const braveUsage = writable<ipc.BraveUsage | null>(null);

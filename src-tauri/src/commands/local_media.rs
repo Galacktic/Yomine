@@ -2,14 +2,21 @@
 
 use std::path::Path;
 
-use tauri::ipc::Channel;
+use tauri::{
+    ipc::Channel,
+    AppHandle,
+    Emitter,
+};
 use yomine::media::{
     brave,
     download,
     ffmpeg,
 };
 
-use crate::events::LoadingMessage;
+use crate::events::{
+    names,
+    LoadingMessage,
+};
 
 #[derive(serde::Serialize)]
 pub struct FfmpegStatus {
@@ -49,6 +56,18 @@ pub async fn install_ffmpeg(progress: Channel<LoadingMessage>) -> Result<String,
 }
 
 #[tauri::command]
-pub async fn test_brave_api_key(api_key: String) -> Result<(), String> {
-    brave::test_key(&api_key).await
+pub fn get_brave_usage() -> Option<brave::BraveUsage> {
+    brave::last_usage()
+}
+
+#[tauri::command]
+pub async fn test_brave_api_key(
+    app: AppHandle,
+    api_key: String,
+) -> Result<Option<brave::BraveUsage>, String> {
+    let usage = brave::test_key(&api_key).await?;
+    if let Some(ref u) = usage {
+        let _ = app.emit(names::BRAVE_USAGE, u);
+    }
+    Ok(usage)
 }

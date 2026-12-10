@@ -14,6 +14,8 @@ use std::{
 
 use tauri::{
     ipc::Channel,
+    AppHandle,
+    Emitter,
     State,
 };
 use yomine::{
@@ -58,7 +60,10 @@ use crate::{
         TimeStampDto,
         YomitanStatusDto,
     },
-    events::LoadingMessage,
+    events::{
+        names,
+        LoadingMessage,
+    },
     media::{
         media_fields,
         Cut,
@@ -94,8 +99,15 @@ pub struct BatchStep {
     preview_image: Option<String>,
 }
 
+fn emit_brave_usage(app: &AppHandle) {
+    if let Some(usage) = yomine::media::brave::last_usage() {
+        let _ = app.emit(names::BRAVE_USAGE, usage);
+    }
+}
+
 #[tauri::command]
 pub async fn mine_batch_item(
+    app: AppHandle,
     state: State<'_, Mutex<AppState>>,
     player: State<'_, PlayerHandle>,
     batch_id: String,
@@ -212,6 +224,9 @@ pub async fn mine_batch_item(
             }
         }
     }
+    if matches!(source, Ok(MediaSource::Audiobook { .. })) {
+        emit_brave_usage(&app);
+    }
     Ok(BatchStep { batch, failure, preview_file, preview_image })
 }
 
@@ -266,6 +281,7 @@ pub async fn get_line_media(
 /// `yomine::media::brave::CACHE` so subsequent mining reuses the same image).
 #[tauri::command]
 pub async fn get_term_image_preview(
+    app: AppHandle,
     state: State<'_, Mutex<AppState>>,
     word: String,
 ) -> Result<Option<String>, String> {
@@ -277,7 +293,9 @@ pub async fn get_term_image_preview(
     if mode != MiningMode::Audiobook || api_key.trim().is_empty() || word.trim().is_empty() {
         return Ok(None);
     }
-    match yomine::media::brave::search_image(&api_key, &word).await {
+    let result = yomine::media::brave::search_image(&api_key, &word).await;
+    emit_brave_usage(&app);
+    match result {
         Ok(Some((bytes, ext))) => {
             let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
             Ok(Some(crate::media::data_uri(ext, &encoded)))

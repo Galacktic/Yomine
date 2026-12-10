@@ -107,6 +107,7 @@ pub fn run() {
             commands::player::launch_mpv,
             commands::local_media::get_ffmpeg_status,
             commands::local_media::install_ffmpeg,
+            commands::local_media::get_brave_usage,
             commands::local_media::test_brave_api_key,
             commands::file::pair_video,
             commands::file::open_video,

@@ -27,6 +27,7 @@ pub mod names {
     pub const EXPORT_COMPLETE: &str = "export-complete";
     pub const SETTINGS_CHANGED: &str = "settings-changed";
     pub const USER_THEMES_CHANGED: &str = "user-themes-changed";
+    pub const BRAVE_USAGE: &str = "brave-usage";
     pub const ERROR: &str = "error";
 }
 

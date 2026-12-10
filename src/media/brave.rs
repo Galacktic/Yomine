@@ -9,6 +9,8 @@ use std::{
     time::{
         Duration,
         Instant,
+        SystemTime,
+        UNIX_EPOCH,
     },
 };
 
@@ -50,6 +52,28 @@ static RATE_GATE: tokio::sync::Mutex<Option<Instant>> = tokio::sync::Mutex::cons
 
 type CachedImage = Option<(Vec<u8>, &'static str)>;
 static CACHE: LazyLock<Mutex<HashMap<String, CachedImage>>> = LazyLock::new(Mutex::default);
+static LAST_USAGE: LazyLock<Mutex<Option<BraveUsage>>> = LazyLock::new(Mutex::default);
+
+/// One Brave Search API rate-limit window parsed from response headers.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BraveRateWindow {
+    pub window_secs: u64,
+    pub limit: u64,
+    pub remaining: u64,
+    pub reset_secs: u64,
+}
+
+/// Latest observed Brave Search API quota/rate-limit snapshot from response headers.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BraveUsage {
+    pub windows: Vec<BraveRateWindow>,
+    pub updated_at_ms: i64,
+}
+
+/// Returns the most recently observed Brave Search API rate limits without calling the API.
+pub fn last_usage() -> Option<BraveUsage> {
+    LAST_USAGE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 #[derive(Deserialize)]
 struct SearchResponse {
@@ -85,14 +109,15 @@ pub async fn search_image(
     search_image_at(ENDPOINT, api_key, query, true).await
 }
 
-/// Verifies that `api_key` is accepted by Brave Search Image API.
-pub async fn test_key(api_key: &str) -> Result<(), String> {
+/// Verifies that `api_key` is accepted by Brave Search Image API and returns its latest
+/// observed rate-limit headers.
+pub async fn test_key(api_key: &str) -> Result<Option<BraveUsage>, String> {
     let key = api_key.trim();
     if key.is_empty() {
         return Err("Enter a Brave Search API key first.".into());
     }
     let _ = fetch_candidates(ENDPOINT, key, "猫", false).await.map_err(|e| e.message)?;
-    Ok(())
+    Ok(last_usage())
 }
 
 async fn search_image_at(
@@ -158,6 +183,56 @@ async fn wait_rate_limit() {
     *last = Some(Instant::now());
 }
 
+fn record_rate_limits(headers: &reqwest::header::HeaderMap) {
+    if let Some(usage) = parse_rate_limits(headers) {
+        *LAST_USAGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(usage);
+    }
+}
+
+fn parse_rate_limits(headers: &reqwest::header::HeaderMap) -> Option<BraveUsage> {
+    let parse_u64s = |name: &str| -> Vec<u64> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(',').filter_map(|p| p.trim().parse::<u64>().ok()).collect())
+            .unwrap_or_default()
+    };
+    let limits = parse_u64s("x-ratelimit-limit");
+    let remaining = parse_u64s("x-ratelimit-remaining");
+    let resets = parse_u64s("x-ratelimit-reset");
+    let policy_windows: Vec<u64> = headers
+        .get("x-ratelimit-policy")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.split(',')
+                .filter_map(|part| {
+                    part.split(';')
+                        .find_map(|kv| kv.trim().strip_prefix("w="))
+                        .and_then(|w| w.trim().parse::<u64>().ok())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let count = limits.len().min(remaining.len());
+    if count == 0 {
+        return None;
+    }
+    let windows = (0..count)
+        .map(|i| BraveRateWindow {
+            window_secs: policy_windows.get(i).copied().unwrap_or_else(|| if i == 0 { 1 } else { 2_592_000 }),
+            limit: limits[i],
+            remaining: remaining[i],
+            reset_secs: resets.get(i).copied().unwrap_or(0),
+        })
+        .collect();
+    let updated_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Some(BraveUsage { windows, updated_at_ms })
+}
+
 async fn fetch_candidates(
     endpoint: &str,
     api_key: &str,
@@ -182,6 +257,7 @@ async fn fetch_candidates(
             })?;
 
         let status = response.status();
+        record_rate_limits(response.headers());
         if status.as_u16() == 401 || status.as_u16() == 403 {
             return Err(SearchError {
                 is_auth: true,
@@ -432,5 +508,28 @@ mod tests {
         assert!(!is_allowed_image_url("http://10.0.0.5/secret.png", false));
         assert!(!is_allowed_image_url("http://[::1]/a.png", false));
         assert!(!is_allowed_image_url("file:///etc/passwd", false));
+    }
+
+    #[test]
+    fn parses_brave_rate_limit_headers_for_burst_and_monthly_windows() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-ratelimit-limit", "50, 2000".parse().unwrap());
+        headers.insert("x-ratelimit-remaining", "49, 1950".parse().unwrap());
+        headers.insert("x-ratelimit-reset", "1, 1868310".parse().unwrap());
+        headers.insert("x-ratelimit-policy", "50;w=1, 2000;w=2678400".parse().unwrap());
+
+        let usage = parse_rate_limits(&headers).unwrap();
+        assert_eq!(
+            usage.windows,
+            vec![
+                BraveRateWindow { window_secs: 1, limit: 50, remaining: 49, reset_secs: 1 },
+                BraveRateWindow {
+                    window_secs: 2_678_400,
+                    limit: 2000,
+                    remaining: 1950,
+                    reset_secs: 1_868_310,
+                },
+            ]
+        );
     }
 }
